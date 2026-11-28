@@ -30914,10 +30914,12 @@ async function ensureDownloadsKellyFilesSchema() {
           object_key text NOT NULL DEFAULT '',
           managed_by_admin boolean NOT NULL DEFAULT false,
           sort_order integer NOT NULL DEFAULT 0,
+          deleted_at timestamptz,
           created_at timestamptz NOT NULL DEFAULT now(),
           updated_at timestamptz NOT NULL DEFAULT now()
         )
       `);
+      await pool.query('ALTER TABLE public.downloads_kelly_files ADD COLUMN IF NOT EXISTS deleted_at timestamptz');
       const count = await pool.query('SELECT COUNT(*)::int AS count FROM public.downloads_kelly_files');
       if (Number(count.rows[0]?.count) === 0) {
         const root = path.join(__dirname, 'www', 'downloads-kelly');
@@ -30956,7 +30958,7 @@ async function getDownloadsKellyFiles() {
   await ensureDownloadsKellyFilesSchema();
   const result = await pool.query(`
     SELECT id, category, file, size, url, sort_order, updated_at
-    FROM public.downloads_kelly_files
+    FROM public.downloads_kelly_files WHERE deleted_at IS NULL
     ORDER BY CASE category WHEN 'main' THEN 0 WHEN 'top' THEN 1 ELSE 2 END, sort_order, created_at, id
   `);
   return result.rows.map((row) => ({ ...row, size: Number(row.size) || 0 }));
@@ -31034,7 +31036,7 @@ app.post('/api/downloads-kelly/admin/files/:id/replace', requireDownloadsKellyAd
   let objectKey = '';
   try {
     await ensureDownloadsKellyFilesSchema();
-    const current = await pool.query('SELECT id, category, file, object_key, managed_by_admin FROM public.downloads_kelly_files WHERE id = $1', [String(req.params.id || '')]);
+    const current = await pool.query('SELECT id, category, file, object_key, managed_by_admin FROM public.downloads_kelly_files WHERE id = $1 AND deleted_at IS NULL', [String(req.params.id || '')]);
     if (!current.rowCount) return res.status(404).json({ success: false, message: 'Arquivo não encontrado.' });
     const buffer = readDownloadsKellyVideoUpload(req);
     objectKey = downloadsKellyVideoObjectKey(current.rows[0].category);
@@ -31059,13 +31061,28 @@ app.patch('/api/downloads-kelly/admin/files/:id', requireDownloadsKellyAdmin, as
     const file = normalizeDownloadsKellyFileName(req.body?.file);
     const result = await pool.query(`
       UPDATE public.downloads_kelly_files SET file = $2, updated_at = now()
-      WHERE id = $1 RETURNING id, category, file, size, url, sort_order, updated_at
+      WHERE id = $1 AND deleted_at IS NULL RETURNING id, category, file, size, url, sort_order, updated_at
     `, [String(req.params.id || ''), file]);
     if (!result.rowCount) return res.status(404).json({ success: false, message: 'Arquivo não encontrado.' });
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, file: { ...result.rows[0], size: Number(result.rows[0].size) || 0 } });
   } catch (error) {
     res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Não foi possível renomear o arquivo.' });
+  }
+});
+
+app.delete('/api/downloads-kelly/admin/files/:id', requireDownloadsKellyAdmin, async (req, res) => {
+  try {
+    await ensureDownloadsKellyFilesSchema();
+    const result = await pool.query(`
+      UPDATE public.downloads_kelly_files SET deleted_at = now(), updated_at = now()
+      WHERE id = $1 AND deleted_at IS NULL RETURNING id
+    `, [String(req.params.id || '')]);
+    if (!result.rowCount) return res.status(404).json({ success: false, message: 'Faixa não encontrada ou já removida.' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true });
+  } catch (error) {
+    res.status(error.statusCode || 500).json({ success: false, message: error.message || 'Não foi possível excluir a faixa.' });
   }
 });
 
