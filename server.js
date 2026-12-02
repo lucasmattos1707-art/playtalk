@@ -34324,7 +34324,7 @@ app.post('/api/arabesque/admin/password/change', async (req, res) => {
   const adminId = String(req.body?.adminId || '');
   const verificationToken = String(req.body?.verificationToken || '');
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
-  if (!/^[0-9a-f-]{36}$/i.test(adminId) || password.length < 12 || password.length > 200) { res.status(400).json({ error: 'A senha precisa ter pelo menos 12 caracteres.' }); return; }
+  if (!/^[0-9a-f-]{36}$/i.test(adminId) || password.length < 4 || password.length > 200) { res.status(400).json({ error: 'Pelo menos 4 digitos' }); return; }
   let proof;
   try { proof = jwt.verify(verificationToken, JWT_SECRET); } catch (_error) { proof = null; }
   const storedProof = proof?.nonce ? arabesqueTopPasswordProofs.get(proof.nonce) : null;
