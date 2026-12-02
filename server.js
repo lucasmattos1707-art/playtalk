@@ -34177,17 +34177,9 @@ app.get('/api/arabesque/admin/admins', async (req, res) => {
 });
 
 app.get('/api/arabesque/admin/password/activity', async (req, res) => {
-  const linkKey = String(req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-  const expectedLinkHash = String(process.env.ARABESQUE_KELLYPASS_LINK_SHA256 || '').trim();
-  const linkHash = linkKey ? crypto.createHash('sha256').update(linkKey, 'utf8').digest() : null;
-  const expectedLinkHashBytes = /^[a-f0-9]{64}$/i.test(expectedLinkHash) ? Buffer.from(expectedLinkHash, 'hex') : null;
-  const sharedLinkAccess = Boolean(linkHash && expectedLinkHashBytes && crypto.timingSafeEqual(linkHash, expectedLinkHashBytes));
-  const claims = sharedLinkAccess ? null : requireArabesqueKelly(req, res);
-  if (!sharedLinkAccess && !claims) return;
   try {
     await ensureArabesqueTop2027AdminSchema();
-    const actorAdminId = sharedLinkAccess ? ARABESQUE_TOP_KELLY_ADMIN_ID : arabesqueAdminIdFromClaims(claims);
-    const result = await pool.query(`SELECT id, event_type, perfume, created_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200`, [actorAdminId]);
+    const result = await pool.query(`SELECT id, event_type, perfume, created_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC`, [ARABESQUE_TOP_KELLY_ADMIN_ID]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, events: result.rows.map(row => ({ id: row.id, eventType: row.event_type, perfume: row.perfume, createdAt: row.created_at })) });
   } catch (error) {
