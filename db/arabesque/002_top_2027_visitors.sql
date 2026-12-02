@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS arabesque.top_2027_visits (
   last_seen_at timestamptz NOT NULL DEFAULT now(),
   active_seconds integer NOT NULL DEFAULT 0 CHECK (active_seconds >= 0),
   form_started boolean NOT NULL DEFAULT false,
-  form_step smallint NOT NULL DEFAULT 0 CHECK (form_step BETWEEN 0 AND 7),
+  form_step smallint NOT NULL DEFAULT 0 CHECK (form_step BETWEEN 0 AND 8),
   form_completed boolean NOT NULL DEFAULT false,
   lead_id text REFERENCES arabesque.top_2027_leads(id) ON DELETE SET NULL,
   converted boolean NOT NULL DEFAULT false,
