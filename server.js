@@ -34243,13 +34243,32 @@ app.post('/api/arabesque/admin/password/verify-perfume', async (req, res) => {
       return;
     }
     const nonce = crypto.randomUUID();
-    arabesqueTopPasswordProofs.set(nonce, { adminId, kellyId, expiresAt: Date.now() + 120000 });
+    arabesqueTopPasswordProofs.set(nonce, { adminId, kellyId, truthConfirmed: false, expiresAt: Date.now() + 120000 });
     const verificationToken = jwt.sign({ sub: kellyId, scope: 'arabesque-perfume-verification', target: adminId, nonce }, JWT_SECRET, { expiresIn: '2m' });
     res.json({ success: true, verified: true, verificationToken });
   } catch (error) {
     console.error('Arabesque perfume verification failed:', error?.message || error);
     res.status(error.statusCode || 502).json({ error: 'A Luna não conseguiu verificar agora. Tente novamente.' });
   }
+});
+
+app.post('/api/arabesque/admin/password/confirm-truth', (req, res) => {
+  const claims = requireArabesqueKelly(req, res);
+  if (!claims) return;
+  const verificationToken = String(req.body?.verificationToken || '');
+  if (req.body?.confirmed !== true) { res.status(400).json({ error: 'Confirme que as informações são verdadeiras.' }); return; }
+  let proof;
+  try { proof = jwt.verify(verificationToken, JWT_SECRET); } catch (_error) { proof = null; }
+  const storedProof = proof?.nonce ? arabesqueTopPasswordProofs.get(proof.nonce) : null;
+  const kellyId = arabesqueAdminIdFromClaims(claims);
+  if (!proof || proof.scope !== 'arabesque-perfume-verification' || proof.sub !== kellyId || !storedProof || storedProof.kellyId !== kellyId || storedProof.adminId !== proof.target || storedProof.expiresAt < Date.now()) {
+    res.status(403).json({ error: 'Confirme novamente o perfume antes de continuar.' });
+    return;
+  }
+  storedProof.truthConfirmed = true;
+  const confirmedToken = jwt.sign({ sub: kellyId, scope: 'arabesque-perfume-verification', target: proof.target, nonce: proof.nonce, truthConfirmed: true }, JWT_SECRET, { expiresIn: '2m' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ success: true, verificationToken: confirmedToken });
 });
 
 app.post('/api/arabesque/admin/password/change', async (req, res) => {
@@ -34262,8 +34281,8 @@ app.post('/api/arabesque/admin/password/change', async (req, res) => {
   let proof;
   try { proof = jwt.verify(verificationToken, JWT_SECRET); } catch (_error) { proof = null; }
   const storedProof = proof?.nonce ? arabesqueTopPasswordProofs.get(proof.nonce) : null;
-  if (!proof || proof.scope !== 'arabesque-perfume-verification' || proof.target !== adminId || proof.sub !== arabesqueAdminIdFromClaims(claims) || !storedProof || storedProof.adminId !== adminId || storedProof.kellyId !== proof.sub || storedProof.expiresAt < Date.now()) {
-    res.status(403).json({ error: 'Confirme novamente a verificação do perfume.' });
+  if (!proof || proof.scope !== 'arabesque-perfume-verification' || proof.truthConfirmed !== true || proof.target !== adminId || proof.sub !== arabesqueAdminIdFromClaims(claims) || !storedProof || storedProof.truthConfirmed !== true || storedProof.adminId !== adminId || storedProof.kellyId !== proof.sub || storedProof.expiresAt < Date.now()) {
+    res.status(403).json({ error: 'Conclua a verificação do perfume e confirme que as informações são verdadeiras.' });
     return;
   }
   arabesqueTopPasswordProofs.delete(proof.nonce);
