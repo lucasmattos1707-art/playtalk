@@ -33770,6 +33770,169 @@ app.post('/api/insonic/intakes', async (req, res) => {
   }
 });
 
+const arabesqueTopChatRate = new Map();
+const arabesqueTopLeadRate = new Map();
+const ARABESQUE_TOP_RATE_WINDOW_MS = 15 * 60 * 1000;
+
+function allowArabesqueTopRequest(map, key, limit) {
+  const now = Date.now();
+  const recent = (map.get(key) || []).filter((time) => now - time < ARABESQUE_TOP_RATE_WINDOW_MS);
+  if (recent.length >= limit) return false;
+  recent.push(now);
+  map.set(key, recent);
+  if (map.size > 5000) {
+    for (const [storedKey, times] of map) {
+      if (!times.some((time) => now - time < ARABESQUE_TOP_RATE_WINDOW_MS)) map.delete(storedKey);
+    }
+  }
+  return true;
+}
+
+async function ensureArabesqueTop2027Schema(db = pool) {
+  if (!db) throw new Error('DATABASE_URL nao configurada.');
+  await db.query(`
+    CREATE SCHEMA IF NOT EXISTS arabesque;
+    CREATE TABLE IF NOT EXISTS arabesque.top_2027_leads (
+      id text PRIMARY KEY,
+      responsible_name text NOT NULL,
+      student_name text NOT NULL,
+      student_age smallint NOT NULL CHECK (student_age BETWEEN 1 AND 99),
+      modality text NOT NULL CHECK (modality IN ('Ballet', 'Jazz', 'Ballet e Jazz')),
+      contact_phone text NOT NULL,
+      campaign text NOT NULL DEFAULT 'TOP2027',
+      consent_notice_version text NOT NULL,
+      consented_at timestamptz NOT NULL,
+      status text NOT NULL DEFAULT 'Novo cadastro' CHECK (status IN ('Novo cadastro', 'Em atendimento', 'Confirmado', 'Não convertido')),
+      created_at timestamptz NOT NULL DEFAULT now(),
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS top_2027_leads_created_idx ON arabesque.top_2027_leads (created_at DESC);
+    CREATE INDEX IF NOT EXISTS top_2027_leads_status_idx ON arabesque.top_2027_leads (status, created_at DESC);
+    CREATE TABLE IF NOT EXISTS arabesque.top_2027_lead_events (
+      id bigserial PRIMARY KEY,
+      lead_id text NOT NULL REFERENCES arabesque.top_2027_leads(id) ON DELETE CASCADE,
+      event_type text NOT NULL,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS top_2027_lead_events_lead_idx ON arabesque.top_2027_lead_events (lead_id, created_at DESC);
+  `);
+}
+
+app.post('/api/arabesque/top-2027/leads', async (req, res) => {
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 100);
+  if (!allowArabesqueTopRequest(arabesqueTopLeadRate, ip, 5)) {
+    res.status(429).json({ error: 'Muitas tentativas. Aguarde alguns minutos e tente novamente.' });
+    return;
+  }
+  const input = req.body || {};
+  const responsible = String(input.responsible || '').trim().slice(0, 100);
+  const student = String(input.student || '').trim().slice(0, 100);
+  const age = Number(input.age);
+  const modality = String(input.modality || '').trim();
+  const phone = String(input.whatsapp || '').replace(/\D/g, '').slice(0, 11);
+  const allowedModalities = new Set(['Ballet', 'Jazz', 'Ballet e Jazz']);
+  if (String(input.website || '').trim()) {
+    res.status(201).json({ success: true });
+    return;
+  }
+  if (responsible.length < 2 || student.length < 2 || !Number.isInteger(age) || age < 1 || age > 99
+    || !allowedModalities.has(modality) || !/^\d{10,11}$/.test(phone)
+    || input.guardianConsent !== true) {
+    res.status(400).json({ error: 'Confira os campos e confirme a autorização do responsável para enviar o cadastro.' });
+    return;
+  }
+  if (!pool) {
+    res.status(503).json({ error: 'O cadastro está temporariamente indisponível. Tente novamente em instantes.' });
+    return;
+  }
+  let client = null;
+  try {
+    client = await pool.connect();
+    await ensureArabesqueTop2027Schema(client);
+    await client.query('BEGIN');
+    const id = crypto.randomUUID();
+    await client.query(`
+      INSERT INTO arabesque.top_2027_leads
+        (id, responsible_name, student_name, student_age, modality, contact_phone, consent_notice_version, consented_at)
+      VALUES ($1, $2, $3, $4, $5, $6, 'top-2027-v1', now())
+    `, [id, responsible, student, age, modality, phone]);
+    await client.query(`INSERT INTO arabesque.top_2027_lead_events (lead_id, event_type) VALUES ($1, 'lead_created')`, [id]);
+    await client.query('COMMIT');
+    res.status(201).json({ success: true, reference: id.slice(0, 8) });
+  } catch (error) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Arabesque TOP 2027 lead save failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível receber seu cadastro agora. Tente novamente.' });
+  } finally {
+    if (client) client.release();
+  }
+});
+
+app.post('/api/arabesque/top-2027/chat', async (req, res) => {
+  const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 100);
+  if (!allowArabesqueTopRequest(arabesqueTopChatRate, ip, 18)) {
+    res.status(429).json({ error: 'A Luna precisa de uma pausinha. Tente novamente em alguns minutos.' });
+    return;
+  }
+  const messages = (Array.isArray(req.body?.messages) ? req.body.messages : [])
+    .map((message) => ({
+      role: message?.role === 'assistant' ? 'assistant' : 'user',
+      content: typeof message?.content === 'string' ? message.content.trim().slice(0, 1200) : ''
+    }))
+    .filter((message) => message.content)
+    .slice(-10);
+  if (!messages.length || messages[messages.length - 1].role !== 'user') {
+    res.status(400).json({ error: 'Envie uma mensagem para a Luna.' });
+    return;
+  }
+  if (!OPENAI_API_KEY || OPENAI_API_KEY.includes('fake')) {
+    res.status(503).json({ error: 'A Luna está temporariamente indisponível.' });
+    return;
+  }
+  const instructions = [
+    'Você é Luna, assistente virtual do Studio Arabesque, e conversa em português brasileiro com simpatia e clareza.',
+    'Ajude apenas com informações presentes neste resumo da campanha de rematrícula Plano TOP 2027 para alunas atuais.',
+    'O plano cobre fevereiro a dezembro de 2027; promete manter a mensalidade de 2027 no valor de 2026; inclui Ballet, Jazz ou ambos; há possibilidade de parcelamento no cartão e de trancamento por até um mês, conforme condições do plano.',
+    'O cadastro é apenas um pedido de contato e não confirma rematrícula, contratação ou pagamento. A equipe do Studio retorna pelo telefone informado no formulário.',
+    'Valores exatos, prazo de adesão, parcelas/juros e regras de cancelamento, devolução e trancamento ainda precisam ser confirmados pela equipe. Não invente detalhes, disponibilidade, aulas ou dados pessoais.',
+    'Não peça nomes, idade, telefone ou outros dados pessoais pelo chat. Oriente a família a usar o formulário de interesse para solicitar contato.',
+    'Se perguntarem algo fora do resumo, diga com transparência que não tem esse detalhe confirmado e convide a enviar o formulário para receber atendimento.',
+    'Seja breve, acolhedora e não afirme que o usuário já está matriculado.'
+  ].join(' ');
+  try {
+    const upstream = await fetch('https://api.openai.com/v1/responses', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'gpt-6-luna',
+        instructions,
+        input: messages.map((message) => ({
+          type: 'message', role: message.role,
+          content: [{ type: message.role === 'assistant' ? 'output_text' : 'input_text', text: message.content }]
+        }))
+      }),
+      signal: AbortSignal.timeout(45000)
+    });
+    const raw = await upstream.text();
+    let payload = null;
+    try { payload = raw ? JSON.parse(raw) : null; } catch (_error) { payload = null; }
+    if (!upstream.ok) {
+      console.error('Arabesque TOP 2027 Luna upstream failed:', upstream.status);
+      res.status(502).json({ error: 'Não consegui responder agora. Tente novamente em instantes.' });
+      return;
+    }
+    const text = extractResponseText(payload);
+    if (!text) {
+      res.status(502).json({ error: 'A Luna não conseguiu montar uma resposta agora.' });
+      return;
+    }
+    res.json({ success: true, text, model: 'gpt-6-luna' });
+  } catch (error) {
+    console.error('Arabesque TOP 2027 Luna request failed:', error?.message || error);
+    res.status(502).json({ error: 'Não consegui responder agora. Tente novamente em instantes.' });
+  }
+});
+
 app.post('/api/chat/openai', async (req, res) => {
   const messages = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const requestedSystemPrompt = typeof req.body?.systemPrompt === 'string' ? req.body.systemPrompt.trim() : '';
