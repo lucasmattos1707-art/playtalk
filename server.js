@@ -33775,7 +33775,6 @@ const arabesqueTopLeadRate = new Map();
 const arabesqueTopAdminRate = new Map();
 const arabesqueTopTranscribeRate = new Map();
 const ARABESQUE_TOP_RATE_WINDOW_MS = 15 * 60 * 1000;
-let arabesqueTopLastCleanupAt = 0;
 
 function arabesqueTopClientIp(req) {
   const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
@@ -33808,12 +33807,14 @@ async function ensureArabesqueTop2027Schema(db = pool) {
       modality text NOT NULL CHECK (modality IN ('Ballet', 'Jazz', 'Ballet e Jazz')),
       contact_phone text NOT NULL,
       campaign text NOT NULL DEFAULT 'TOP2027',
+      entry_type text NOT NULL DEFAULT 'rematricula' CHECK (entry_type IN ('rematricula', 'primeira_vez')),
       consent_notice_version text NOT NULL,
       consented_at timestamptz NOT NULL,
       status text NOT NULL DEFAULT 'Novo cadastro' CHECK (status IN ('Novo cadastro', 'Em atendimento', 'Confirmado', 'Não convertido')),
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE arabesque.top_2027_leads ADD COLUMN IF NOT EXISTS entry_type text NOT NULL DEFAULT 'rematricula';
     CREATE INDEX IF NOT EXISTS top_2027_leads_created_idx ON arabesque.top_2027_leads (created_at DESC);
     CREATE INDEX IF NOT EXISTS top_2027_leads_status_idx ON arabesque.top_2027_leads (status, created_at DESC);
     CREATE TABLE IF NOT EXISTS arabesque.top_2027_lead_events (
@@ -33838,6 +33839,7 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
   const age = Number(input.age);
   const modality = String(input.modality || '').trim();
   const phone = String(input.whatsapp || '').replace(/\D/g, '').slice(0, 11);
+  const entryType = String(input.entryType || 'rematricula');
   const allowedModalities = new Set(['Ballet', 'Jazz', 'Ballet e Jazz']);
   if (String(input.website || '').trim()) {
     res.status(201).json({ success: true });
@@ -33845,7 +33847,7 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
   }
   if (responsible.length < 2 || student.length < 2 || !Number.isInteger(age) || age < 1 || age > 99
     || !allowedModalities.has(modality) || !/^\d{10,11}$/.test(phone)
-    || input.guardianConsent !== true) {
+    || !['rematricula', 'primeira_vez'].includes(entryType) || input.guardianConsent !== true) {
     res.status(400).json({ error: 'Confira os campos e confirme a autorização do responsável para enviar o cadastro.' });
     return;
   }
@@ -33877,12 +33879,12 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
     }
     await client.query(`
       INSERT INTO arabesque.top_2027_leads
-        (id, responsible_name, student_name, student_age, modality, contact_phone, consent_notice_version, consented_at, visitor_id)
-      VALUES ($1, $2, $3, $4, $5, $6, 'top-2027-v1', now(), $7)
-    `, [id, responsible, student, age, modality, phone, visitorId]);
+        (id, responsible_name, student_name, student_age, modality, contact_phone, consent_notice_version, consented_at, visitor_id, entry_type)
+      VALUES ($1, $2, $3, $4, $5, $6, 'top-2027-v1', now(), $7, $8)
+    `, [id, responsible, student, age, modality, phone, visitorId, entryType]);
     await client.query(`INSERT INTO arabesque.top_2027_lead_events (lead_id, event_type) VALUES ($1, 'lead_created')`, [id]);
     if (visitId && visitorId) {
-      await client.query(`UPDATE arabesque.top_2027_visits SET lead_id = $2, form_started = true, form_step = 7, form_completed = true, last_seen_at = now(), expires_at = now() + interval '90 days' WHERE id = $1`, [visitId, id]);
+      await client.query(`UPDATE arabesque.top_2027_visits SET lead_id = $2, form_started = true, form_step = 7, form_completed = true, last_seen_at = now() WHERE id = $1`, [visitId, id]);
     }
     await client.query('COMMIT');
     res.status(201).json({ success: true, reference: id.slice(0, 8) });
@@ -33920,13 +33922,6 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const now = Date.now();
-    if (now - arabesqueTopLastCleanupAt > 60 * 60 * 1000) {
-      arabesqueTopLastCleanupAt = now;
-      await client.query(`DELETE FROM arabesque.top_2027_visits WHERE expires_at < now()`);
-      await client.query(`UPDATE arabesque.top_2027_visitors SET ip_hash = NULL WHERE ip_hash IS NOT NULL AND last_seen_at < now() - interval '90 days'`);
-      await client.query(`DELETE FROM arabesque.top_2027_visitors v WHERE v.ip_hash IS NULL AND NOT EXISTS (SELECT 1 FROM arabesque.top_2027_visits s WHERE s.visitor_id = v.id) AND NOT EXISTS (SELECT 1 FROM arabesque.top_2027_leads l WHERE l.visitor_id = v.id)`);
-    }
     let visitResult = await client.query('SELECT id, visitor_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
     if (!visitResult.rowCount) {
       const visitorId = crypto.randomUUID();
@@ -33947,7 +33942,7 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
       UPDATE arabesque.top_2027_visits
       SET active_seconds = $2, form_started = form_started OR $3,
           form_step = GREATEST(form_step, $4), form_completed = form_completed OR $5,
-          last_seen_at = now(), expires_at = now() + interval '90 days'
+          last_seen_at = now()
       WHERE id = $1
     `, [visitId, newSeconds, formStarted, formStep, formCompleted]);
     await client.query(`UPDATE arabesque.top_2027_visitors SET last_seen_at = now(), total_active_seconds = total_active_seconds + $2 WHERE id = $1`, [visitResult.rows[0].visitor_id, Math.max(0, newSeconds - oldSeconds)]);
@@ -34021,7 +34016,7 @@ app.post('/api/arabesque/admin/logout', (req, res) => {
 app.get('/api/arabesque/admin/dashboard', async (req, res) => {
   if (!requireArabesqueTopAdmin(req, res)) return;
   try {
-    const [metrics, visits] = await Promise.all([
+    const [metrics, visits, completedUsers] = await Promise.all([
       pool.query(`
         SELECT COUNT(*) FILTER (WHERE NOT expired_test)::int AS total_visits,
           COUNT(DISTINCT visitor_id) FILTER (WHERE NOT expired_test)::int AS unique_visitors,
@@ -34032,13 +34027,13 @@ app.get('/api/arabesque/admin/dashboard', async (req, res) => {
         FROM (
           SELECT s.*, COALESCE(lower(btrim(l.responsible_name)) = 'teste' AND l.created_at <= now() - interval '10 minutes', false) AS expired_test
           FROM arabesque.top_2027_visits s LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id
-          WHERE s.expires_at > now()
         ) current_visits
       `),
-      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE s.expires_at > now() AND (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`)
+      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`),
+      pool.query(`SELECT s.id, l.id AS lead_id, s.visit_number, v.visitor_number, COALESCE(s.converted, l.status = 'Convertido', false) AS converted, true AS form_started, 7 AS form_step, true AS form_completed, l.responsible_name, l.student_name, l.entry_type, l.status AS lead_status FROM arabesque.top_2027_leads l LEFT JOIN arabesque.top_2027_visits s ON s.lead_id = l.id LEFT JOIN arabesque.top_2027_visitors v ON v.id = COALESCE(s.visitor_id, l.visitor_id) WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes' ORDER BY l.created_at DESC LIMIT 500`)
     ]);
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ success: true, metrics: metrics.rows[0], visitors: visits.rows });
+    res.json({ success: true, metrics: metrics.rows[0], visitors: visits.rows, completedUsers: completedUsers.rows });
   } catch (error) {
     console.error('Arabesque admin dashboard failed:', error?.message || error);
     res.status(503).json({ error: 'Não foi possível carregar os visitantes agora.' });
@@ -34104,6 +34099,70 @@ app.delete('/api/arabesque/admin/visits/:visitId', async (req, res) => {
     await client.query('ROLLBACK').catch(() => {});
     console.error('Arabesque visitor deletion failed:', error?.message || error);
     res.status(503).json({ error: 'Não foi possível excluir esses dados agora.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.patch('/api/arabesque/admin/leads/:leadId', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  const leadId = String(req.params.leadId || '');
+  const converted = req.body?.converted === true;
+  if (!/^[0-9a-f-]{36}$/i.test(leadId)) {
+    res.status(400).json({ error: 'Inscrição inválida.' });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const updated = await client.query(`UPDATE arabesque.top_2027_leads SET status = $2, updated_at = now() WHERE id = $1 RETURNING id`, [leadId, converted ? 'Convertido' : 'Em atendimento']);
+    if (!updated.rowCount) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Inscrição não encontrada.' });
+      return;
+    }
+    await client.query(`UPDATE arabesque.top_2027_visits SET converted = $2, converted_at = CASE WHEN $2 THEN COALESCE(converted_at, now()) ELSE NULL END WHERE lead_id = $1`, [leadId, converted]);
+    await client.query('INSERT INTO arabesque.top_2027_lead_events (lead_id, event_type) VALUES ($1, $2)', [leadId, converted ? 'converted' : 'conversion_removed']);
+    await client.query('COMMIT');
+    res.json({ success: true, converted });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Arabesque lead status update failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível atualizar a inscrição agora.' });
+  } finally {
+    client.release();
+  }
+});
+
+app.delete('/api/arabesque/admin/leads/:leadId', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  const leadId = String(req.params.leadId || '');
+  if (!/^[0-9a-f-]{36}$/i.test(leadId)) {
+    res.status(400).json({ error: 'Inscrição inválida.' });
+    return;
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const selected = await client.query('SELECT visitor_id FROM arabesque.top_2027_leads WHERE id = $1 FOR UPDATE', [leadId]);
+    if (!selected.rowCount) {
+      await client.query('ROLLBACK');
+      res.status(404).json({ error: 'Inscrição não encontrada.' });
+      return;
+    }
+    const { visitor_id: visitorId } = selected.rows[0];
+    await client.query('DELETE FROM arabesque.top_2027_visits WHERE lead_id = $1', [leadId]);
+    await client.query('DELETE FROM arabesque.top_2027_leads WHERE id = $1', [leadId]);
+    if (visitorId) {
+      const remaining = await client.query(`SELECT EXISTS (SELECT 1 FROM arabesque.top_2027_visits WHERE visitor_id = $1) OR EXISTS (SELECT 1 FROM arabesque.top_2027_leads WHERE visitor_id = $1) AS in_use`, [visitorId]);
+      if (!remaining.rows[0].in_use) await client.query('DELETE FROM arabesque.top_2027_visitors WHERE id = $1', [visitorId]);
+    }
+    await client.query('COMMIT');
+    res.json({ success: true });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Arabesque lead deletion failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível excluir a inscrição agora.' });
   } finally {
     client.release();
   }

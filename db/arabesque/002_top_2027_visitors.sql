@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS arabesque.top_2027_visits (
   lead_id text REFERENCES arabesque.top_2027_leads(id) ON DELETE SET NULL,
   converted boolean NOT NULL DEFAULT false,
   converted_at timestamptz,
-  expires_at timestamptz NOT NULL DEFAULT (now() + interval '90 days')
+  expires_at timestamptz NOT NULL DEFAULT 'infinity'::timestamptz
 );
 
 ALTER TABLE arabesque.top_2027_leads
@@ -38,4 +38,3 @@ ALTER TABLE arabesque.top_2027_leads
 CREATE INDEX IF NOT EXISTS top_2027_visitors_last_seen_idx ON arabesque.top_2027_visitors (last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS top_2027_visits_visitor_started_idx ON arabesque.top_2027_visits (visitor_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS top_2027_visits_last_seen_idx ON arabesque.top_2027_visits (last_seen_at DESC);
-CREATE INDEX IF NOT EXISTS top_2027_visits_expires_idx ON arabesque.top_2027_visits (expires_at);

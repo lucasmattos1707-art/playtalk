@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS arabesque.top_2027_leads (
   modality text NOT NULL CHECK (modality IN ('Ballet', 'Jazz', 'Ballet e Jazz')),
   contact_phone text NOT NULL,
   campaign text NOT NULL DEFAULT 'TOP2027',
+  entry_type text NOT NULL DEFAULT 'rematricula' CHECK (entry_type IN ('rematricula', 'primeira_vez')),
   consent_notice_version text NOT NULL,
   consented_at timestamptz NOT NULL,
   status text NOT NULL DEFAULT 'Novo cadastro' CHECK (status IN ('Novo cadastro', 'Em atendimento', 'Confirmado', 'Não convertido')),
