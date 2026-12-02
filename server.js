@@ -34047,6 +34047,15 @@ async function ensureArabesqueTop2027AdminSchema() {
       updated_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE UNIQUE INDEX IF NOT EXISTS top_2027_admins_username_lower_idx ON arabesque.top_2027_admins (lower(username));
+    CREATE TABLE IF NOT EXISTS arabesque.top_2027_password_activity (
+      id bigserial PRIMARY KEY,
+      actor_admin_id uuid NOT NULL REFERENCES arabesque.top_2027_admins(id) ON DELETE CASCADE,
+      target_admin_id uuid,
+      event_type text NOT NULL CHECK (event_type IN ('opened', 'perfume_rejected', 'perfume_accepted', 'password_changed')),
+      perfume text,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS top_2027_password_activity_created_idx ON arabesque.top_2027_password_activity (created_at DESC);
   `);
   const existingKelly = await pool.query('SELECT id FROM arabesque.top_2027_admins WHERE id = $1', [ARABESQUE_TOP_KELLY_ADMIN_ID]);
   if (!existingKelly.rowCount) {
@@ -34055,6 +34064,10 @@ async function ensureArabesqueTop2027AdminSchema() {
     if (!passwordHash || !JWT_SECRET) throw Object.assign(new Error('O acesso da Kelly ainda não está configurado.'), { statusCode: 503 });
     await pool.query(`INSERT INTO arabesque.top_2027_admins (id, username, display_name, password_hash, role) VALUES ($1, $2, 'Kelly', $3, 'kelly') ON CONFLICT (id) DO NOTHING`, [ARABESQUE_TOP_KELLY_ADMIN_ID, username, passwordHash]);
   }
+}
+
+async function recordArabesqueTopPasswordActivity(actorAdminId, eventType, perfume = null, targetAdminId = null) {
+  await pool.query(`INSERT INTO arabesque.top_2027_password_activity (actor_admin_id, target_admin_id, event_type, perfume) VALUES ($1, $2, $3, $4)`, [actorAdminId, targetAdminId, eventType, perfume]);
 }
 
 function arabesqueAdminProfile(row) {
@@ -34149,15 +34162,31 @@ app.patch('/api/arabesque/admin/profile', async (req, res) => {
 });
 
 app.get('/api/arabesque/admin/admins', async (req, res) => {
-  if (!requireArabesqueKelly(req, res)) return;
+  const claims = requireArabesqueKelly(req, res);
+  if (!claims) return;
   try {
     await ensureArabesqueTop2027AdminSchema();
+    await recordArabesqueTopPasswordActivity(arabesqueAdminIdFromClaims(claims), 'opened');
     const result = await pool.query('SELECT id, username, display_name, role FROM arabesque.top_2027_admins WHERE active = true ORDER BY CASE WHEN role = \'kelly\' THEN 0 ELSE 1 END, lower(display_name)');
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, admins: result.rows.map(arabesqueAdminProfile) });
   } catch (error) {
     console.error('Arabesque admin list failed:', error?.message || error);
     res.status(503).json({ error: 'Não foi possível carregar os administradores.' });
+  }
+});
+
+app.get('/api/arabesque/admin/password/activity', async (req, res) => {
+  const claims = requireArabesqueKelly(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueTop2027AdminSchema();
+    const result = await pool.query(`SELECT id, event_type, perfume, created_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC LIMIT 200`, [arabesqueAdminIdFromClaims(claims)]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, events: result.rows.map(row => ({ id: row.id, eventType: row.event_type, perfume: row.perfume, createdAt: row.created_at })) });
+  } catch (error) {
+    console.error('Arabesque password activity read failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível carregar as atividades agora.' });
   }
 });
 
@@ -34207,7 +34236,9 @@ app.post('/api/arabesque/admin/password/verify-perfume', async (req, res) => {
       model: 'gpt-6-luna', reasoningEffort: 'none', maxOutputTokens: 80, store: false, timeoutMs: 12000,
       textFormat: { type: 'json_schema', name: 'arabesque_perfume_check', strict: true, schema: { type: 'object', additionalProperties: false, properties: { plausible: { type: 'boolean' } }, required: ['plausible'] } }
     });
-    if (checked?.parsed?.plausible !== true) {
+    const perfumeAccepted = checked?.parsed?.plausible === true;
+    await recordArabesqueTopPasswordActivity(kellyId, perfumeAccepted ? 'perfume_accepted' : 'perfume_rejected', perfume, adminId);
+    if (!perfumeAccepted) {
       res.json({ success: true, verified: false, message: 'Esse não parece um nome de perfume, tente novamente.' });
       return;
     }
@@ -34241,6 +34272,7 @@ app.post('/api/arabesque/admin/password/change', async (req, res) => {
     const passwordHash = await bcrypt.hash(password, 12);
     const updated = await pool.query('UPDATE arabesque.top_2027_admins SET password_hash = $2, updated_at = now() WHERE id = $1 AND active = true RETURNING id', [adminId, passwordHash]);
     if (!updated.rowCount) { res.status(404).json({ error: 'Administrador não encontrado.' }); return; }
+    await recordArabesqueTopPasswordActivity(arabesqueAdminIdFromClaims(claims), 'password_changed', null, adminId);
     res.json({ success: true });
   } catch (error) {
     console.error('Arabesque admin password update failed:', error?.message || error);
