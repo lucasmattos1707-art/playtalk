@@ -106,6 +106,7 @@ const INSONIC_TEXT_MODEL = env(process.env.INSONIC_TEXT_MODEL) || OPENAI_CHAT_FA
 const OPENAI_USERNAME_REVIEW_MODEL = env(process.env.OPENAI_USERNAME_REVIEW_MODEL) || 'gpt-4.1';
 const OPENAI_TRANSLATE_MODEL = env(process.env.OPENAI_TRANSLATE_MODEL) || 'gpt-4.1-mini';
 const OPENAI_CHAT_ALLOWED_MODELS = new Set([
+  'gpt-6-luna',
   'gpt-5.5',
   'gpt-5-nano',
   'gpt-5-mini',
@@ -125,6 +126,9 @@ const ALLOWED_CORS_ORIGINS = String(process.env.ALLOWED_CORS_ORIGINS || '')
 
 const buildAllowedCorsOrigins = () => {
   const allowed = new Set([
+    'https://arabesquestudio-site.onrender.com',
+    'https://arabesquestudio.art',
+    'https://www.arabesquestudio.art',
     'http://localhost:3000',
     'http://127.0.0.1:3000',
     'http://localhost',
