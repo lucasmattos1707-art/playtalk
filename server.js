@@ -34056,6 +34056,12 @@ async function ensureArabesqueTop2027AdminSchema() {
       created_at timestamptz NOT NULL DEFAULT now()
     );
     CREATE INDEX IF NOT EXISTS top_2027_password_activity_created_idx ON arabesque.top_2027_password_activity (created_at DESC);
+    CREATE TABLE IF NOT EXISTS arabesque.top_2027_password_reminders (
+      id bigserial PRIMARY KEY,
+      actor_admin_id uuid NOT NULL REFERENCES arabesque.top_2027_admins(id) ON DELETE CASCADE,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE INDEX IF NOT EXISTS top_2027_password_reminders_created_idx ON arabesque.top_2027_password_reminders (created_at DESC);
   `);
   const existingKelly = await pool.query('SELECT id FROM arabesque.top_2027_admins WHERE id = $1', [ARABESQUE_TOP_KELLY_ADMIN_ID]);
   if (!existingKelly.rowCount) {
@@ -34179,12 +34185,55 @@ app.get('/api/arabesque/admin/admins', async (req, res) => {
 app.get('/api/arabesque/admin/password/activity', async (req, res) => {
   try {
     await ensureArabesqueTop2027AdminSchema();
-    const result = await pool.query(`SELECT id, event_type, perfume, created_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC`, [ARABESQUE_TOP_KELLY_ADMIN_ID]);
+    const result = await pool.query(`
+      SELECT id::text AS id, event_type, perfume, created_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1
+      UNION ALL
+      SELECT 'reminder-' || id::text AS id, 'reminder_restored' AS event_type, NULL::text AS perfume, created_at FROM arabesque.top_2027_password_reminders WHERE actor_admin_id = $1
+      ORDER BY created_at DESC, id DESC`, [ARABESQUE_TOP_KELLY_ADMIN_ID]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, events: result.rows.map(row => ({ id: row.id, eventType: row.event_type, perfume: row.perfume, createdAt: row.created_at })) });
   } catch (error) {
     console.error('Arabesque password activity read failed:', error?.message || error);
     res.status(503).json({ error: 'Não foi possível carregar as atividades agora.' });
+  }
+});
+
+const ARABESQUE_KELLY_REMINDER_INITIAL_AT = new Date('2026-12-02T23:28:00.000Z');
+
+function arabesqueSaoPauloEndOfDay(date) {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
+  const value = Object.fromEntries(parts.map(part => [part.type, part.value]));
+  return new Date(`${value.year}-${value.month}-${value.day}T23:59:59.999-03:00`);
+}
+
+app.get('/api/arabesque/admin/password/reminder', async (req, res) => {
+  const claims = requireArabesqueKelly(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueTop2027AdminSchema();
+    const restored = await pool.query('SELECT created_at FROM arabesque.top_2027_password_reminders WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [ARABESQUE_TOP_KELLY_ADMIN_ID]);
+    const requiredAfter = restored.rows[0]?.created_at ? new Date(restored.rows[0].created_at) : ARABESQUE_KELLY_REMINDER_INITIAL_AT;
+    const deadlineAt = arabesqueSaoPauloEndOfDay(requiredAfter);
+    const changed = await pool.query(`SELECT MAX(created_at) AS changed_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 AND target_admin_id = $1 AND event_type = 'password_changed' AND created_at > $2`, [ARABESQUE_TOP_KELLY_ADMIN_ID, requiredAfter]);
+    const lastPasswordChangedAt = changed.rows[0]?.changed_at ? new Date(changed.rows[0].changed_at) : null;
+    const now = new Date();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, show: now < deadlineAt && !lastPasswordChangedAt, requiredAfter: requiredAfter.toISOString(), deadlineAt: deadlineAt.toISOString(), lastPasswordChangedAt: lastPasswordChangedAt?.toISOString() || null });
+  } catch (error) {
+    console.error('Arabesque Kelly password reminder read failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível conferir o lembrete agora.' });
+  }
+});
+
+app.post('/api/arabesque/admin/password/reminder/restore', async (req, res) => {
+  try {
+    await ensureArabesqueTop2027AdminSchema();
+    const result = await pool.query('INSERT INTO arabesque.top_2027_password_reminders (actor_admin_id) VALUES ($1) RETURNING created_at', [ARABESQUE_TOP_KELLY_ADMIN_ID]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({ success: true, requiredAfter: new Date(result.rows[0].created_at).toISOString() });
+  } catch (error) {
+    console.error('Arabesque Kelly password reminder restore failed:', error?.message || error);
+    res.status(503).json({ error: 'Não foi possível reativar o lembrete agora.' });
   }
 });
 
