@@ -34372,18 +34372,34 @@ app.delete('/api/arabesque/admin/visits/:visitId', async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    const selected = await client.query('SELECT visitor_id FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
+    const selected = await client.query('SELECT visitor_id, lead_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
     if (!selected.rowCount) {
       await client.query('ROLLBACK');
       res.status(404).json({ error: 'Visita não encontrada.' });
       return;
     }
-    const visitorId = selected.rows[0].visitor_id;
-    const counts = await client.query('SELECT COUNT(*)::int AS visits FROM arabesque.top_2027_visits WHERE visitor_id = $1', [visitorId]);
-    await client.query('DELETE FROM arabesque.top_2027_leads WHERE visitor_id = $1', [visitorId]);
-    await client.query('DELETE FROM arabesque.top_2027_visitors WHERE id = $1', [visitorId]);
+    const { visitor_id: visitorId, lead_id: leadId, active_seconds: activeSeconds = 0 } = selected.rows[0];
+    const remainingLeadVisits = leadId
+      ? await client.query('SELECT COUNT(*)::int AS visits FROM arabesque.top_2027_visits WHERE lead_id = $1 AND id <> $2', [leadId, visitId])
+      : { rows: [{ visits: 0 }] };
+    await client.query('DELETE FROM arabesque.top_2027_visits WHERE id = $1', [visitId]);
+    const deletedLead = leadId && Number(remainingLeadVisits.rows[0].visits) === 0
+      ? await client.query('DELETE FROM arabesque.top_2027_leads WHERE id = $1 RETURNING id', [leadId])
+      : { rowCount: 0 };
+    const remainingVisitorData = await client.query(`
+      SELECT EXISTS (SELECT 1 FROM arabesque.top_2027_visits WHERE visitor_id = $1)
+        OR EXISTS (SELECT 1 FROM arabesque.top_2027_leads WHERE visitor_id = $1) AS in_use
+    `, [visitorId]);
+    if (remainingVisitorData.rows[0].in_use) {
+      await client.query(`UPDATE arabesque.top_2027_visitors
+        SET visit_count = GREATEST(0, visit_count - 1),
+            total_active_seconds = GREATEST(0, total_active_seconds - $2)
+        WHERE id = $1`, [visitorId, Number(activeSeconds || 0)]);
+    } else {
+      await client.query('DELETE FROM arabesque.top_2027_visitors WHERE id = $1', [visitorId]);
+    }
     await client.query('COMMIT');
-    res.json({ success: true, deletedVisits: counts.rows[0].visits });
+    res.json({ success: true, deletedVisits: 1, deletedLeads: deletedLead.rowCount });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('Arabesque visitor deletion failed:', error?.message || error);
