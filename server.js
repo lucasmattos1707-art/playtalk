@@ -34377,6 +34377,7 @@ app.post('/api/arabesque/admin/logout', (req, res) => {
 app.get('/api/arabesque/admin/dashboard', async (req, res) => {
   if (!requireArabesqueTopAdmin(req, res)) return;
   try {
+    await ensureArabesqueTop2027Schema();
     const [metrics, visits, completedUsers] = await Promise.all([
       pool.query(`
         SELECT COUNT(*) FILTER (WHERE NOT expired_test)::int AS total_visits,
