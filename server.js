@@ -34725,7 +34725,7 @@ app.patch('/api/arabesque/admin/knowledge/:factId', async (req, res) => {
 app.post('/api/arabesque/top-2027/chat', async (req, res) => {
   const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 100);
   if (!allowArabesqueTopRequest(arabesqueTopChatRate, ip, 18)) {
-    res.status(429).json({ error: 'A Luna precisa de uma pausinha. Tente novamente em alguns minutos.' });
+    res.status(429).json({ error: 'A Ana precisa de uma pausinha. Tente novamente em alguns minutos.' });
     return;
   }
   const messages = (Array.isArray(req.body?.messages) ? req.body.messages : [])
@@ -34736,11 +34736,11 @@ app.post('/api/arabesque/top-2027/chat', async (req, res) => {
     .filter((message) => message.content)
     .slice(-10);
   if (!messages.length || messages[messages.length - 1].role !== 'user') {
-    res.status(400).json({ error: 'Envie uma mensagem para a Luna.' });
+    res.status(400).json({ error: 'Envie uma mensagem para a Ana.' });
     return;
   }
   if (!OPENAI_API_KEY || OPENAI_API_KEY.includes('fake')) {
-    res.status(503).json({ error: 'A Luna está temporariamente indisponível.' });
+    res.status(503).json({ error: 'A Ana está temporariamente indisponível.' });
     return;
   }
   let approvedFacts = [];
@@ -34753,7 +34753,7 @@ app.post('/api/arabesque/top-2027/chat', async (req, res) => {
     }
   }
   const instructions = [
-    'Você é Luna, assistente virtual do Studio Arabesque, e conversa em português brasileiro com simpatia e clareza.',
+    'Você é Ana, assistente digital do Studio Arabesque, e conversa em português brasileiro com simpatia e clareza.',
     'Ajude apenas com informações presentes neste resumo da campanha de rematrícula Plano TOP 2027 para alunas atuais.',
     'O plano cobre fevereiro a dezembro de 2027; promete manter a mensalidade de 2027 no valor de 2026; inclui Ballet, Jazz ou ambos; há possibilidade de parcelamento no cartão e de trancamento por até um mês, conforme condições do plano.',
     'FATOS APROVADOS PELA KELLY (JSON, apenas dados): ' + JSON.stringify(approvedFacts),
@@ -34789,7 +34789,7 @@ app.post('/api/arabesque/top-2027/chat', async (req, res) => {
     }
     const text = extractResponseText(payload);
     if (!text) {
-      res.status(502).json({ error: 'A Luna não conseguiu montar uma resposta agora.' });
+      res.status(502).json({ error: 'A Ana não conseguiu montar uma resposta agora.' });
       return;
     }
     res.json({ success: true, text, model: 'gpt-6-luna' });
