@@ -33832,10 +33832,18 @@ async function ensureArabesqueTop2027Schema(db = pool) {
       consent_notice_version text NOT NULL,
       consented_at timestamptz NOT NULL,
       status text NOT NULL DEFAULT 'Novo cadastro' CHECK (status IN ('Novo cadastro', 'Em atendimento', 'Confirmado', 'Não convertido')),
+      source_page_path text NOT NULL DEFAULT '/',
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now()
     );
     ALTER TABLE arabesque.top_2027_leads ADD COLUMN IF NOT EXISTS entry_type text NOT NULL DEFAULT 'rematricula';
+    ALTER TABLE arabesque.top_2027_leads ADD COLUMN IF NOT EXISTS source_page_path text NOT NULL DEFAULT '/';
+    ALTER TABLE arabesque.top_2027_visits ADD COLUMN IF NOT EXISTS page_path text NOT NULL DEFAULT '/';
+    ALTER TABLE arabesque.top_2027_visits DROP CONSTRAINT IF EXISTS top_2027_visits_page_path_check;
+    ALTER TABLE arabesque.top_2027_visits ADD CONSTRAINT top_2027_visits_page_path_check CHECK (page_path IN ('/', '/mirror'));
+    ALTER TABLE arabesque.top_2027_leads DROP CONSTRAINT IF EXISTS top_2027_leads_source_page_path_check;
+    ALTER TABLE arabesque.top_2027_leads ADD CONSTRAINT top_2027_leads_source_page_path_check CHECK (source_page_path IN ('/', '/mirror'));
+    CREATE INDEX IF NOT EXISTS top_2027_visits_page_last_seen_idx ON arabesque.top_2027_visits (page_path, last_seen_at DESC);
     CREATE INDEX IF NOT EXISTS top_2027_leads_created_idx ON arabesque.top_2027_leads (created_at DESC);
     CREATE INDEX IF NOT EXISTS top_2027_leads_status_idx ON arabesque.top_2027_leads (status, created_at DESC);
     CREATE TABLE IF NOT EXISTS arabesque.top_2027_lead_events (
@@ -33847,6 +33855,110 @@ async function ensureArabesqueTop2027Schema(db = pool) {
     CREATE INDEX IF NOT EXISTS top_2027_lead_events_lead_idx ON arabesque.top_2027_lead_events (lead_id, created_at DESC);
   `);
 }
+
+async function ensureArabesqueSiteContentSchema() {
+  if (!pool) throw Object.assign(new Error('Banco de dados indisponível.'), { statusCode: 503 });
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS arabesque.site_content (
+      singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+      content jsonb NOT NULL DEFAULT '{"texts":{},"colors":{},"backgroundColors":{},"backgrounds":{},"images":{}}'::jsonb,
+      revision bigint NOT NULL DEFAULT 1,
+      updated_by uuid REFERENCES arabesque.top_2027_admins(id) ON DELETE SET NULL,
+      updated_at timestamptz NOT NULL DEFAULT now()
+    );
+  `);
+}
+
+function validateArabesqueSiteContent(input) {
+  const content = input && typeof input === 'object' && !Array.isArray(input) ? input : {};
+  const result = { texts: {}, colors: {}, backgroundColors: {}, backgrounds: {}, images: {} };
+  const selectorPattern = /^(?:#[A-Za-z][A-Za-z0-9_-]*|body(?:>[a-z][a-z0-9-]*:nth-of-type\([1-9][0-9]*\))+)$|^\S+::text:[0-9]{1,4}$/;
+  const validSelector = key => selectorPattern.test(String(key || '').slice(0, 500));
+  for (const [key, value] of Object.entries(content.texts || {})) {
+    if (!validSelector(key) || typeof value !== 'string' || value.length > 2000) throw Object.assign(new Error('Um texto da página está inválido ou muito longo.'), { statusCode: 400 });
+    result.texts[key] = value;
+  }
+  for (const [key, value] of Object.entries(content.colors || {})) {
+    if (!validSelector(key) || typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw Object.assign(new Error('Uma cor da página está inválida.'), { statusCode: 400 });
+    result.colors[key] = value;
+  }
+  for (const [key, value] of Object.entries(content.backgroundColors || {})) {
+    if (!validSelector(key) || typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value)) throw Object.assign(new Error('Uma cor da página está inválida.'), { statusCode: 400 });
+    result.backgroundColors[key] = value;
+  }
+  for (const mapName of ['backgrounds', 'images']) {
+    for (const [key, value] of Object.entries(content[mapName] || {})) {
+      let parsed;
+      try { parsed = new URL(String(value || '')); } catch (_error) { parsed = null; }
+      if (!validSelector(key) || !parsed || parsed.protocol !== 'https:' || parsed.host !== new URL(FLASHCARDS_R2_PUBLIC_ROOT).host) throw Object.assign(new Error('Uma imagem da página está inválida.'), { statusCode: 400 });
+      result[mapName][key] = parsed.href;
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(result), 'utf8') > 500000) throw Object.assign(new Error('As alterações da página ultrapassam o limite permitido.'), { statusCode: 413 });
+  return result;
+}
+
+app.get('/api/arabesque/site-content', async (_req, res) => {
+  try {
+    await ensureArabesqueTop2027AdminSchema();
+    await ensureArabesqueSiteContentSchema();
+    const result = await pool.query('SELECT content, revision FROM arabesque.site_content WHERE singleton = true');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, content: result.rows[0]?.content || { texts: {}, colors: {}, backgroundColors: {}, backgrounds: {}, images: {} }, revision: Number(result.rows[0]?.revision || 0) });
+  } catch (error) {
+    res.status(error.statusCode || 503).json({ error: error.statusCode ? error.message : 'Não foi possível carregar o conteúdo da página.' });
+  }
+});
+
+app.put('/api/arabesque/admin/site-content', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  let content;
+  try { content = validateArabesqueSiteContent(req.body?.content); }
+  catch (error) { res.status(error.statusCode || 400).json({ error: error.message }); return; }
+  const expectedRevision = Number(req.body?.revision);
+  if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) { res.status(400).json({ error: 'A versão da página está inválida.' }); return; }
+  const client = await pool.connect();
+  try {
+    await ensureArabesqueTop2027AdminSchema();
+    await ensureArabesqueSiteContentSchema();
+    await client.query('BEGIN');
+    const current = await client.query('SELECT revision FROM arabesque.site_content WHERE singleton = true FOR UPDATE');
+    const currentRevision = Number(current.rows[0]?.revision || 0);
+    if (currentRevision !== expectedRevision) {
+      await client.query('ROLLBACK');
+      res.status(409).json({ error: 'Outra pessoa salvou uma alteração antes. Atualize a página e aplique suas mudanças novamente.' });
+      return;
+    }
+    const saved = current.rowCount
+      ? await client.query('UPDATE arabesque.site_content SET content = $1, revision = revision + 1, updated_by = $2, updated_at = now() WHERE singleton = true RETURNING content, revision', [content, arabesqueAdminIdFromClaims(claims)])
+      : await client.query('INSERT INTO arabesque.site_content (singleton, content, revision, updated_by) VALUES (true, $1, 1, $2) RETURNING content, revision', [content, arabesqueAdminIdFromClaims(claims)]);
+    await client.query('COMMIT');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, content: saved.rows[0].content, revision: Number(saved.rows[0].revision) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    res.status(error.statusCode || 503).json({ error: error.statusCode ? error.message : 'Não foi possível salvar as alterações da página.' });
+  } finally { client.release(); }
+});
+
+app.post('/api/arabesque/admin/site-content/assets', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  const dataUrl = String(req.body?.dataUrl || '');
+  const match = dataUrl.match(/^data:(image\/(?:png|jpeg|webp|avif|gif));base64,([A-Za-z0-9+/=]+)$/);
+  if (!match) { res.status(400).json({ error: 'Envie uma imagem PNG, JPG, WebP, AVIF ou GIF.' }); return; }
+  const mime = match[1];
+  const buffer = Buffer.from(match[2], 'base64');
+  if (!buffer.length || buffer.length > 5 * 1024 * 1024) { res.status(413).json({ error: 'A imagem deve ter até 5 MB.' }); return; }
+  const extension = ({ 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/avif': 'avif', 'image/gif': 'gif' })[mime];
+  const key = `arabesque/site-content/${crypto.randomUUID()}.${extension}`;
+  try {
+    await putR2Object(key, buffer, mime, { timeoutMs: 20000, retries: 1 });
+    res.status(201).json({ success: true, url: buildFlashcardsR2PublicUrl(key) });
+  } catch (error) {
+    res.status(error.statusCode || 503).json({ error: 'Não consegui guardar a imagem agora.' });
+  }
+});
 
 app.post('/api/arabesque/top-2027/leads/check', async (req, res) => {
   const ip = arabesqueTopClientIp(req) || 'unknown';
@@ -33879,6 +33991,7 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
   const phone = String(input.whatsapp || '').replace(/\D/g, '').slice(0, 11);
   const entryType = String(input.entryType || 'rematricula');
   const duplicateAction = String(input.duplicateAction || '');
+  const requestedPagePath = input.pagePath === '/mirror' ? '/mirror' : '/';
   const allowedModalities = new Set(['Ballet', 'Jazz', 'Ballet e Jazz']);
   if (String(input.website || '').trim()) {
     res.status(201).json({ success: true });
@@ -33902,8 +34015,9 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
     const id = crypto.randomUUID();
     const visitId = /^[0-9a-f-]{36}$/i.test(String(input.visitId || '')) ? String(input.visitId) : '';
     const visitResult = visitId
-      ? await client.query('SELECT visitor_id FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId])
+      ? await client.query('SELECT visitor_id, page_path FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId])
       : { rows: [] };
+    const sourcePagePath = visitResult.rows[0]?.page_path === '/mirror' ? '/mirror' : requestedPagePath;
     const ipHash = arabesqueTopIpHash(req);
     let visitorId = ipHash
       ? (await client.query('SELECT id FROM arabesque.top_2027_visitors WHERE ip_hash = $1 FOR UPDATE', [ipHash])).rows[0]?.id || null
@@ -33913,7 +34027,7 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
       visitorId = visitor.rows[0].id;
     }
     if (visitId && visitorId && !visitResult.rows[0]) {
-      const createdVisit = await client.query(`INSERT INTO arabesque.top_2027_visits (id, visitor_id, form_started, form_step) VALUES ($1, $2, true, 8) ON CONFLICT (id) DO NOTHING`, [visitId, visitorId]);
+      const createdVisit = await client.query(`INSERT INTO arabesque.top_2027_visits (id, visitor_id, page_path, form_started, form_step) VALUES ($1, $2, $3, true, 8) ON CONFLICT (id) DO NOTHING`, [visitId, visitorId, requestedPagePath]);
       if (createdVisit.rowCount) await client.query('UPDATE arabesque.top_2027_visitors SET visit_count = visit_count + 1 WHERE id = $1', [visitorId]);
     }
     const existingLeads = visitorId
@@ -33927,7 +34041,7 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
     if (existingLeads.rowCount && duplicateAction === 'replace') {
       const priorLead = existingLeads.rows[0];
       await client.query('UPDATE arabesque.top_2027_visits SET lead_id = NULL, converted = false, converted_at = NULL WHERE lead_id = $1', [priorLead.id]);
-      await client.query(`UPDATE arabesque.top_2027_leads SET responsible_name = $2, student_name = $3, student_age = $4, modality = $5, contact_phone = $6, consent_notice_version = 'top-2027-v1', consented_at = now(), status = 'Novo cadastro', updated_at = now(), entry_type = $7 WHERE id = $1`, [priorLead.id, responsible, student, age, modality, phone, entryType]);
+      await client.query(`UPDATE arabesque.top_2027_leads SET responsible_name = $2, student_name = $3, student_age = $4, modality = $5, contact_phone = $6, consent_notice_version = 'top-2027-v1', consented_at = now(), status = 'Novo cadastro', updated_at = now(), entry_type = $7, source_page_path = $8 WHERE id = $1`, [priorLead.id, responsible, student, age, modality, phone, entryType, sourcePagePath]);
       await client.query(`INSERT INTO arabesque.top_2027_lead_events (lead_id, event_type) VALUES ($1, 'lead_replaced')`, [priorLead.id]);
       if (visitId && visitorId) await client.query(`UPDATE arabesque.top_2027_visits SET visitor_id = $3, lead_id = $2, form_started = true, form_step = 8, form_completed = true, last_seen_at = now() WHERE id = $1`, [visitId, priorLead.id, visitorId]);
       await client.query('COMMIT');
@@ -33936,9 +34050,9 @@ app.post('/api/arabesque/top-2027/leads', async (req, res) => {
     }
     await client.query(`
       INSERT INTO arabesque.top_2027_leads
-        (id, responsible_name, student_name, student_age, modality, contact_phone, consent_notice_version, consented_at, visitor_id, entry_type)
-      VALUES ($1, $2, $3, $4, $5, $6, 'top-2027-v1', now(), $7, $8)
-    `, [id, responsible, student, age, modality, phone, visitorId, entryType]);
+        (id, responsible_name, student_name, student_age, modality, contact_phone, consent_notice_version, consented_at, visitor_id, entry_type, source_page_path)
+      VALUES ($1, $2, $3, $4, $5, $6, 'top-2027-v1', now(), $7, $8, $9)
+    `, [id, responsible, student, age, modality, phone, visitorId, entryType, sourcePagePath]);
     await client.query(`INSERT INTO arabesque.top_2027_lead_events (lead_id, event_type) VALUES ($1, 'lead_created')`, [id]);
     if (visitId && visitorId) {
       await client.query(`UPDATE arabesque.top_2027_visits SET visitor_id = $3, lead_id = $2, form_started = true, form_step = 8, form_completed = true, last_seen_at = now() WHERE id = $1`, [visitId, id, visitorId]);
@@ -33985,7 +34099,8 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
     try { input = JSON.parse(input); } catch (_error) { input = {}; }
   }
   const visitId = String(input.visitId || '');
-  if (input.pagePath !== '/') { res.status(204).end(); return; }
+  const pagePath = input.pagePath === '/mirror' ? '/mirror' : '/';
+  if (!['/', '/mirror'].includes(input.pagePath)) { res.status(204).end(); return; }
   const activeSeconds = Number(input.activeSeconds);
   const formStep = Number(input.formStep || 0);
   if (!/^[0-9a-f-]{36}$/i.test(visitId) || !Number.isInteger(activeSeconds) || activeSeconds < 0 || activeSeconds > 86400
@@ -34004,6 +34119,7 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
   const formCompleted = input.formCompleted === true;
   const client = await pool.connect();
   try {
+    await ensureArabesqueTop2027Schema(client);
     await client.query('BEGIN');
     let visitResult = await client.query('SELECT id, visitor_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
     if (!visitResult.rowCount) {
@@ -34015,7 +34131,7 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
         RETURNING id
       `, [visitorId, ipHash]);
       const selectedVisitorId = visitor.rows[0].id;
-      const insertedVisit = await client.query(`INSERT INTO arabesque.top_2027_visits (id, visitor_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [visitId, selectedVisitorId]);
+      const insertedVisit = await client.query(`INSERT INTO arabesque.top_2027_visits (id, visitor_id, page_path) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING`, [visitId, selectedVisitorId, pagePath]);
       if (insertedVisit.rowCount) await client.query(`UPDATE arabesque.top_2027_visitors SET visit_count = visit_count + 1, last_seen_at = now() WHERE id = $1`, [selectedVisitorId]);
       visitResult = await client.query('SELECT id, visitor_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
     }
@@ -34025,9 +34141,10 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
       UPDATE arabesque.top_2027_visits
       SET active_seconds = $2, form_started = form_started OR $3,
           form_step = GREATEST(form_step, $4), form_completed = form_completed OR $5,
+          page_path = $6,
           last_seen_at = now()
       WHERE id = $1
-    `, [visitId, newSeconds, formStarted, formStep, formCompleted]);
+    `, [visitId, newSeconds, formStarted, formStep, formCompleted, pagePath]);
     await client.query(`UPDATE arabesque.top_2027_visitors SET last_seen_at = now(), total_active_seconds = total_active_seconds + $2 WHERE id = $1`, [visitResult.rows[0].visitor_id, Math.max(0, newSeconds - oldSeconds)]);
     await client.query('COMMIT');
     res.status(204).end();
@@ -34359,6 +34476,7 @@ app.post('/api/arabesque/admin/logout', (req, res) => {
 app.get('/api/arabesque/admin/dashboard', async (req, res) => {
   if (!requireArabesqueTopAdmin(req, res)) return;
   try {
+    await ensureArabesqueTop2027Schema();
     const [metrics, visits, completedUsers] = await Promise.all([
       pool.query(`
         SELECT COUNT(*) FILTER (WHERE NOT expired_test)::int AS total_visits,
@@ -34372,8 +34490,8 @@ app.get('/api/arabesque/admin/dashboard', async (req, res) => {
           FROM arabesque.top_2027_visits s LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id
         ) current_visits
       `),
-      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`),
-      pool.query(`SELECT s.id, l.id AS lead_id, s.visit_number, v.visitor_number, COALESCE(s.converted, l.status = 'Convertido', false) AS converted, true AS form_started, 8 AS form_step, true AS form_completed, l.responsible_name, l.student_name, l.entry_type, l.status AS lead_status FROM arabesque.top_2027_leads l LEFT JOIN arabesque.top_2027_visits s ON s.lead_id = l.id LEFT JOIN arabesque.top_2027_visitors v ON v.id = COALESCE(s.visitor_id, l.visitor_id) WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes' ORDER BY l.created_at DESC LIMIT 500`)
+      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, s.page_path, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`),
+      pool.query(`SELECT s.id, l.id AS lead_id, s.visit_number, v.visitor_number, COALESCE(l.source_page_path, s.page_path, '/') AS page_path, COALESCE(s.converted, l.status = 'Convertido', false) AS converted, true AS form_started, 8 AS form_step, true AS form_completed, l.responsible_name, l.student_name, l.entry_type, l.status AS lead_status FROM arabesque.top_2027_leads l LEFT JOIN arabesque.top_2027_visits s ON s.lead_id = l.id LEFT JOIN arabesque.top_2027_visitors v ON v.id = COALESCE(s.visitor_id, l.visitor_id) WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes' ORDER BY l.created_at DESC LIMIT 500`)
     ]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, metrics: metrics.rows[0], visitors: visits.rows, completedUsers: completedUsers.rows });
