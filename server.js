@@ -33802,13 +33802,23 @@ function arabesqueTopIpHash(req) {
   return ip && secret ? crypto.createHmac('sha256', secret).update(`arabesque-top-2027:${ip}`).digest('hex') : '';
 }
 
-async function lookupArabesqueApproximateCity(ip) {
+const arabesqueTopCityLookupCooldown = new Map();
+
+async function lookupArabesqueApproximateCity(ip, ipHash) {
   if (!ip || ip === 'unknown' || ip === '::1' || ip.startsWith('127.')) return null;
+  const now = Date.now();
+  if ((arabesqueTopCityLookupCooldown.get(ipHash) || 0) > now) return null;
+  arabesqueTopCityLookupCooldown.set(ipHash, now + 6 * 60 * 60 * 1000);
+  if (arabesqueTopCityLookupCooldown.size > 5000) {
+    for (const [hash, retryAfter] of arabesqueTopCityLookupCooldown) {
+      if (retryAfter <= now) arabesqueTopCityLookupCooldown.delete(hash);
+    }
+  }
   try {
-    const response = await fetch(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, { signal: AbortSignal.timeout(2500) });
+    const response = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: AbortSignal.timeout(3000) });
     if (!response.ok) return null;
     const data = await response.json();
-    if (data?.error || data?.reserved) return null;
+    if (data?.success === false) return null;
     const city = String(data?.city || '').trim().slice(0, 80);
     return city || null;
   } catch (_error) {
@@ -34022,10 +34032,14 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
     await ensureArabesqueTop2027Schema(client);
     await client.query('BEGIN');
     let visitResult = await client.query('SELECT id, visitor_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
+    const knownVisitor = await client.query('SELECT id, city FROM arabesque.top_2027_visitors WHERE ip_hash = $1', [ipHash]);
+    let city = knownVisitor.rows[0]?.city || null;
+    if (!city) {
+      city = await lookupArabesqueApproximateCity(ip, ipHash);
+      if (city && knownVisitor.rowCount) await client.query('UPDATE arabesque.top_2027_visitors SET city = $2 WHERE id = $1 AND city IS NULL', [knownVisitor.rows[0].id, city]);
+    }
     if (!visitResult.rowCount) {
       const visitorId = crypto.randomUUID();
-      const existingVisitor = await client.query('SELECT id, city FROM arabesque.top_2027_visitors WHERE ip_hash = $1', [ipHash]);
-      const city = existingVisitor.rows[0]?.city || await lookupArabesqueApproximateCity(ip);
       const visitor = await client.query(`
         INSERT INTO arabesque.top_2027_visitors (id, ip_hash, city)
         VALUES ($1, $2, $3)
