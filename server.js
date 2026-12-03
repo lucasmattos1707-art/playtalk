@@ -34212,10 +34212,14 @@ app.get('/api/arabesque/admin/password/activity', async (req, res) => {
 
 const ARABESQUE_KELLY_REMINDER_INITIAL_AT = new Date('2026-12-02T23:28:00.000Z');
 
-function arabesqueSaoPauloEndOfDay(date) {
+function arabesqueSaoPauloTomorrowAt22(date) {
   const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(date);
   const value = Object.fromEntries(parts.map(part => [part.type, part.value]));
-  return new Date(`${value.year}-${value.month}-${value.day}T23:59:59.999-03:00`);
+  const tomorrow = new Date(Date.UTC(Number(value.year), Number(value.month) - 1, Number(value.day) + 1));
+  const year = tomorrow.getUTCFullYear();
+  const month = String(tomorrow.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(tomorrow.getUTCDate()).padStart(2, '0');
+  return new Date(`${year}-${month}-${day}T22:00:00-03:00`);
 }
 
 app.get('/api/arabesque/admin/password/reminder', async (req, res) => {
@@ -34225,7 +34229,7 @@ app.get('/api/arabesque/admin/password/reminder', async (req, res) => {
     await ensureArabesqueTop2027AdminSchema();
     const restored = await pool.query('SELECT created_at FROM arabesque.top_2027_password_reminders WHERE actor_admin_id = $1 ORDER BY created_at DESC, id DESC LIMIT 1', [ARABESQUE_TOP_KELLY_ADMIN_ID]);
     const requiredAfter = restored.rows[0]?.created_at ? new Date(restored.rows[0].created_at) : ARABESQUE_KELLY_REMINDER_INITIAL_AT;
-    const deadlineAt = arabesqueSaoPauloEndOfDay(requiredAfter);
+    const deadlineAt = arabesqueSaoPauloTomorrowAt22(requiredAfter);
     const changed = await pool.query(`SELECT MAX(created_at) AS changed_at FROM arabesque.top_2027_password_activity WHERE actor_admin_id = $1 AND target_admin_id = $1 AND event_type = 'password_changed' AND created_at > $2`, [ARABESQUE_TOP_KELLY_ADMIN_ID, requiredAfter]);
     const lastPasswordChangedAt = changed.rows[0]?.changed_at ? new Date(changed.rows[0].changed_at) : null;
     const now = new Date();
