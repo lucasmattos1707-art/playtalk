@@ -3,11 +3,14 @@ CREATE TABLE IF NOT EXISTS arabesque.top_2027_visitors (
   id text PRIMARY KEY,
   visitor_number bigserial UNIQUE NOT NULL,
   ip_hash text UNIQUE,
+  city text,
   first_seen_at timestamptz NOT NULL DEFAULT now(),
   last_seen_at timestamptz NOT NULL DEFAULT now(),
   visit_count integer NOT NULL DEFAULT 0,
   total_active_seconds bigint NOT NULL DEFAULT 0
 );
+
+ALTER TABLE arabesque.top_2027_visitors ADD COLUMN IF NOT EXISTS city text;
 
 CREATE TABLE IF NOT EXISTS arabesque.top_2027_visits (
   id text PRIMARY KEY,
