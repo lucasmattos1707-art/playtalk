@@ -33793,7 +33793,17 @@ function matchesExactArabesquePerfumeName(input, identification) {
 
 function arabesqueTopClientIp(req) {
   const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return (forwarded || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/i, '').slice(0, 100);
+  const host = String(req.hostname || '').toLowerCase();
+  const cloudflareRequest = Boolean(req.headers['cf-ray']) && host === 'fluentlevelup.com';
+  const cloudflareIp = cloudflareRequest ? String(req.headers['cf-connecting-ip'] || '').trim() : '';
+  return (cloudflareIp || forwarded || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/i, '').slice(0, 100);
+}
+
+function arabesqueTopCloudflareCity(req) {
+  const host = String(req.hostname || '').toLowerCase();
+  if (!req.headers['cf-ray'] || host !== 'fluentlevelup.com') return null;
+  const city = String(req.headers['cf-ipcity'] || '').trim().slice(0, 80);
+  return city || null;
 }
 
 function arabesqueTopIpHash(req) {
@@ -34035,7 +34045,7 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
     const knownVisitor = await client.query('SELECT id, city FROM arabesque.top_2027_visitors WHERE ip_hash = $1', [ipHash]);
     let city = knownVisitor.rows[0]?.city || null;
     if (!city) {
-      city = await lookupArabesqueApproximateCity(ip, ipHash);
+      city = arabesqueTopCloudflareCity(req) || await lookupArabesqueApproximateCity(ip, ipHash);
       if (city && knownVisitor.rowCount) await client.query('UPDATE arabesque.top_2027_visitors SET city = $2 WHERE id = $1 AND city IS NULL', [knownVisitor.rows[0].id, city]);
     }
     if (!visitResult.rowCount) {
