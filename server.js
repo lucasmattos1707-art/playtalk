@@ -33793,47 +33793,13 @@ function matchesExactArabesquePerfumeName(input, identification) {
 
 function arabesqueTopClientIp(req) {
   const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  const host = String(req.hostname || '').toLowerCase();
-  const cloudflareRequest = Boolean(req.headers['cf-ray']) && host === 'fluentlevelup.com';
-  const cloudflareIp = cloudflareRequest ? String(req.headers['cf-connecting-ip'] || '').trim() : '';
-  return (cloudflareIp || forwarded || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/i, '').slice(0, 100);
-}
-
-function arabesqueTopCloudflareCity(req) {
-  const host = String(req.hostname || '').toLowerCase();
-  if (!req.headers['cf-ray'] || host !== 'fluentlevelup.com') return null;
-  const city = String(req.headers['cf-ipcity'] || '').trim().slice(0, 80);
-  return city || null;
+  return (forwarded || req.ip || req.socket?.remoteAddress || '').replace(/^::ffff:/i, '').slice(0, 100);
 }
 
 function arabesqueTopIpHash(req) {
   const ip = arabesqueTopClientIp(req);
   const secret = env(process.env.ARABESQUE_VISITOR_HASH_SECRET) || JWT_SECRET;
   return ip && secret ? crypto.createHmac('sha256', secret).update(`arabesque-top-2027:${ip}`).digest('hex') : '';
-}
-
-const arabesqueTopCityLookupCooldown = new Map();
-
-async function lookupArabesqueApproximateCity(ip, ipHash) {
-  if (!ip || ip === 'unknown' || ip === '::1' || ip.startsWith('127.')) return null;
-  const now = Date.now();
-  if ((arabesqueTopCityLookupCooldown.get(ipHash) || 0) > now) return null;
-  arabesqueTopCityLookupCooldown.set(ipHash, now + 6 * 60 * 60 * 1000);
-  if (arabesqueTopCityLookupCooldown.size > 5000) {
-    for (const [hash, retryAfter] of arabesqueTopCityLookupCooldown) {
-      if (retryAfter <= now) arabesqueTopCityLookupCooldown.delete(hash);
-    }
-  }
-  try {
-    const response = await fetch(`https://ipwho.is/${encodeURIComponent(ip)}`, { signal: AbortSignal.timeout(3000) });
-    if (!response.ok) return null;
-    const data = await response.json();
-    if (data?.success === false) return null;
-    const city = String(data?.city || '').trim().slice(0, 80);
-    return city || null;
-  } catch (_error) {
-    return null;
-  }
 }
 
 function allowArabesqueTopRequest(map, key, limit) {
@@ -33854,7 +33820,6 @@ async function ensureArabesqueTop2027Schema(db = pool) {
   if (!db) throw new Error('DATABASE_URL nao configurada.');
   await db.query(`
     CREATE SCHEMA IF NOT EXISTS arabesque;
-    ALTER TABLE IF EXISTS arabesque.top_2027_visitors ADD COLUMN IF NOT EXISTS city text;
     CREATE TABLE IF NOT EXISTS arabesque.top_2027_leads (
       id text PRIMARY KEY,
       responsible_name text NOT NULL,
@@ -34039,23 +34004,16 @@ app.post('/api/arabesque/top-2027/track', express.text({ type: 'text/plain', lim
   const formCompleted = input.formCompleted === true;
   const client = await pool.connect();
   try {
-    await ensureArabesqueTop2027Schema(client);
     await client.query('BEGIN');
     let visitResult = await client.query('SELECT id, visitor_id, active_seconds FROM arabesque.top_2027_visits WHERE id = $1 FOR UPDATE', [visitId]);
-    const knownVisitor = await client.query('SELECT id, city FROM arabesque.top_2027_visitors WHERE ip_hash = $1', [ipHash]);
-    let city = knownVisitor.rows[0]?.city || null;
-    if (!city) {
-      city = arabesqueTopCloudflareCity(req) || await lookupArabesqueApproximateCity(ip, ipHash);
-      if (city && knownVisitor.rowCount) await client.query('UPDATE arabesque.top_2027_visitors SET city = $2 WHERE id = $1 AND city IS NULL', [knownVisitor.rows[0].id, city]);
-    }
     if (!visitResult.rowCount) {
       const visitorId = crypto.randomUUID();
       const visitor = await client.query(`
-        INSERT INTO arabesque.top_2027_visitors (id, ip_hash, city)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (ip_hash) DO UPDATE SET last_seen_at = now(), city = COALESCE(arabesque.top_2027_visitors.city, EXCLUDED.city)
+        INSERT INTO arabesque.top_2027_visitors (id, ip_hash)
+        VALUES ($1, $2)
+        ON CONFLICT (ip_hash) DO UPDATE SET last_seen_at = now()
         RETURNING id
-      `, [visitorId, ipHash, city]);
+      `, [visitorId, ipHash]);
       const selectedVisitorId = visitor.rows[0].id;
       const insertedVisit = await client.query(`INSERT INTO arabesque.top_2027_visits (id, visitor_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [visitId, selectedVisitorId]);
       if (insertedVisit.rowCount) await client.query(`UPDATE arabesque.top_2027_visitors SET visit_count = visit_count + 1, last_seen_at = now() WHERE id = $1`, [selectedVisitorId]);
@@ -34401,7 +34359,6 @@ app.post('/api/arabesque/admin/logout', (req, res) => {
 app.get('/api/arabesque/admin/dashboard', async (req, res) => {
   if (!requireArabesqueTopAdmin(req, res)) return;
   try {
-    await ensureArabesqueTop2027Schema();
     const [metrics, visits, completedUsers] = await Promise.all([
       pool.query(`
         SELECT COUNT(*) FILTER (WHERE NOT expired_test)::int AS total_visits,
@@ -34415,8 +34372,8 @@ app.get('/api/arabesque/admin/dashboard', async (req, res) => {
           FROM arabesque.top_2027_visits s LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id
         ) current_visits
       `),
-      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, v.city AS visitor_city, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`),
-      pool.query(`SELECT s.id, l.id AS lead_id, s.visit_number, v.visitor_number, v.city AS visitor_city, COALESCE(s.converted, l.status = 'Convertido', false) AS converted, true AS form_started, 8 AS form_step, true AS form_completed, l.responsible_name, l.student_name, l.entry_type, l.status AS lead_status FROM arabesque.top_2027_leads l LEFT JOIN arabesque.top_2027_visits s ON s.lead_id = l.id LEFT JOIN arabesque.top_2027_visitors v ON v.id = COALESCE(s.visitor_id, l.visitor_id) WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes' ORDER BY l.created_at DESC LIMIT 500`)
+      pool.query(`SELECT s.id, s.visit_number, v.visitor_number, s.active_seconds, s.form_started, s.form_step, s.form_completed, s.converted, s.started_at, s.last_seen_at, CASE WHEN s.form_completed THEN COALESCE(l.responsible_name, '') ELSE '' END AS responsible_name, CASE WHEN s.form_completed THEN COALESCE(l.student_name, '') ELSE '' END AS student_name, l.status AS lead_status FROM arabesque.top_2027_visits s JOIN arabesque.top_2027_visitors v ON v.id = s.visitor_id LEFT JOIN arabesque.top_2027_leads l ON l.id = s.lead_id WHERE (l.id IS NULL OR lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes') ORDER BY s.last_seen_at DESC LIMIT 500`),
+      pool.query(`SELECT s.id, l.id AS lead_id, s.visit_number, v.visitor_number, COALESCE(s.converted, l.status = 'Convertido', false) AS converted, true AS form_started, 8 AS form_step, true AS form_completed, l.responsible_name, l.student_name, l.entry_type, l.status AS lead_status FROM arabesque.top_2027_leads l LEFT JOIN arabesque.top_2027_visits s ON s.lead_id = l.id LEFT JOIN arabesque.top_2027_visitors v ON v.id = COALESCE(s.visitor_id, l.visitor_id) WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes' ORDER BY l.created_at DESC LIMIT 500`)
     ]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, metrics: metrics.rows[0], visitors: visits.rows, completedUsers: completedUsers.rows });

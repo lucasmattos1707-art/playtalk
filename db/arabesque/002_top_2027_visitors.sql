@@ -10,8 +10,6 @@ CREATE TABLE IF NOT EXISTS arabesque.top_2027_visitors (
   total_active_seconds bigint NOT NULL DEFAULT 0
 );
 
-ALTER TABLE arabesque.top_2027_visitors ADD COLUMN IF NOT EXISTS city text;
-
 CREATE TABLE IF NOT EXISTS arabesque.top_2027_visits (
   id text PRIMARY KEY,
   visit_number bigserial UNIQUE NOT NULL,
