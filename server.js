@@ -34512,6 +34512,10 @@ async function ensureArabesqueGeneralManagementSchema() {
     ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS school text;
     ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS school_shift text;
     ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS photo_webp bytea;
+    ALTER TABLE arabesque.admin_general_students ALTER COLUMN student_age DROP NOT NULL;
+    ALTER TABLE arabesque.admin_general_students ALTER COLUMN modality DROP NOT NULL;
+    ALTER TABLE arabesque.admin_general_students ALTER COLUMN responsible_name DROP NOT NULL;
+    ALTER TABLE arabesque.admin_general_students ALTER COLUMN contact_phone DROP NOT NULL;
     CREATE INDEX IF NOT EXISTS admin_general_students_name_idx ON arabesque.admin_general_students (lower(student_name));
     CREATE INDEX IF NOT EXISTS admin_general_students_class_idx ON arabesque.admin_general_students (class_id);
   `);
@@ -34579,10 +34583,14 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
   try {
     await ensureArabesqueGeneralManagementSchema();
     const studentName = String(req.body?.studentName || '').trim().slice(0, 120);
-    const responsibleName = String(req.body?.responsibleName || '').trim().slice(0, 120);
-    let age = Number(req.body?.age);
-    const modality = String(req.body?.modality || '').trim();
-    const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 11);
+    const responsibleInput = String(req.body?.responsibleName || '').trim().slice(0, 120);
+    const responsibleName = responsibleInput || null;
+    const ageInput = req.body?.age;
+    let age = ageInput === undefined || ageInput === null || ageInput === '' ? null : Number(ageInput);
+    const modalityInput = String(req.body?.modality || '').trim();
+    const modality = modalityInput || null;
+    const phoneInput = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 11);
+    const phone = phoneInput || null;
     const classId = String(req.body?.classId || '').trim();
     const birthDate = String(req.body?.birthDate || '').trim();
     const cpf = String(req.body?.cpf || '').replace(/\D/g, '').slice(0, 11);
@@ -34595,9 +34603,10 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
     const calculatedAge = birthDate ? arabesqueAgeFromBirthDate(birthDate) : null;
     const validBirthDate = !birthDate || calculatedAge !== null;
     if (birthDate && calculatedAge !== null) age = calculatedAge;
-    if (studentName.length < 2 || responsibleName.length < 2 || !Number.isInteger(age) || age < 1 || age > 99
-      || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality) || !/^\d{10,11}$/.test(phone) || !validBirthDate) {
-      res.status(400).json({ success: false, error: 'Confira nome, idade, modalidade, responsável e telefone.' });
+    if (studentName.length < 2 || (age !== null && (!Number.isInteger(age) || age < 1 || age > 99))
+      || (modality && !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality))
+      || (responsibleName && responsibleName.length < 2) || (phone && !/^\d{10,11}$/.test(phone)) || !validBirthDate) {
+      res.status(400).json({ success: false, error: 'Confira o nome e os dados preenchidos.' });
       return;
     }
     if (classId) {
@@ -34605,8 +34614,10 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
       if (!classResult.rowCount) { res.status(400).json({ success: false, error: 'Selecione uma turma válida.' }); return; }
       if (classResult.rows[0].enrolled >= classResult.rows[0].capacity) { res.status(409).json({ success: false, error: 'Essa turma já está sem vagas.' }); return; }
     }
-    const duplicate = await pool.query(`SELECT id FROM arabesque.admin_general_students WHERE lower(btrim(student_name))=lower($1) AND contact_phone=$2 LIMIT 1`, [studentName, phone]);
-    if (duplicate.rowCount) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
+    if (phone) {
+      const duplicate = await pool.query(`SELECT id FROM arabesque.admin_general_students WHERE lower(btrim(student_name))=lower($1) AND contact_phone=$2 LIMIT 1`, [studentName, phone]);
+      if (duplicate.rowCount) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
+    }
     const result = await pool.query(`INSERT INTO arabesque.admin_general_students
       (id, student_name, student_age, birth_date, cpf, rg, address, city, school, school_shift, photo_webp, modality, responsible_name, contact_phone, class_id, created_by)
       VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
@@ -34719,14 +34730,21 @@ app.post('/api/arabesque/admin/general-management/classes', async (req, res) => 
   try {
     await ensureArabesqueGeneralManagementSchema();
     const name = String(req.body?.name || '').trim().slice(0, 100);
-    const ageRange = String(req.body?.ageRange || '').trim().slice(0, 80);
+    const ageMin = Number(req.body?.ageMin);
+    const ageMax = Number(req.body?.ageMax);
+    const ageRange = Number.isInteger(ageMin) && Number.isInteger(ageMax)
+      ? (ageMin === ageMax ? `${ageMin} anos` : `${ageMin} a ${ageMax} anos`) : '';
     const modality = String(req.body?.modality || '').trim();
     const teacher = String(req.body?.teacher || '').trim().slice(0, 120);
     const days = String(req.body?.days || '').trim().slice(0, 100);
+    const allowedDays = ['Segunda', 'Terça', 'Quarta', 'Quinta', 'Sexta', 'Sábado', 'Domingo'];
+    const selectedDays = days.split(' / ').filter(Boolean);
     const time = String(req.body?.time || '').trim();
     const capacity = Number(req.body?.capacity);
-    if (name.length < 2 || !ageRange || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality)
-      || teacher.length < 2 || !days || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)
+    if (name.length < 2 || !ageRange || ageMin < 1 || ageMax > 99 || ageMin > ageMax
+      || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality)
+      || teacher.length < 2 || !selectedDays.length || selectedDays.some(day => !allowedDays.includes(day))
+      || new Set(selectedDays).size !== selectedDays.length || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)
       || !Number.isInteger(capacity) || capacity < 1 || capacity > 100) {
       res.status(400).json({ success: false, error: 'Confira nome, faixa etária, modalidade, professora, dias, horário e vagas.' });
       return;
@@ -34742,6 +34760,21 @@ app.post('/api/arabesque/admin/general-management/classes', async (req, res) => 
     if (error?.code === '23505') { res.status(409).json({ success: false, error: 'Já existe uma turma com esse nome.' }); return; }
     console.error('Arabesque general class create failed:', error?.message || error);
     res.status(503).json({ success: false, error: 'Não foi possível salvar a turma agora.' });
+  }
+});
+
+app.delete('/api/arabesque/admin/general-management/classes/:classId', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const classId = String(req.params.classId || '').trim().slice(0, 120);
+    if (!classId) { res.status(400).json({ success: false, error: 'Turma inválida.' }); return; }
+    const result = await pool.query('DELETE FROM arabesque.admin_general_classes WHERE id=$1 RETURNING id', [classId]);
+    if (!result.rowCount) { res.status(404).json({ success: false, error: 'Turma não encontrada.' }); return; }
+    res.json({ success: true, deletedId: classId });
+  } catch (error) {
+    console.error('Arabesque general class delete failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível excluir a turma agora.' });
   }
 });
 
