@@ -34504,6 +34504,14 @@ async function ensureArabesqueGeneralManagementSchema() {
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now()
     );
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS birth_date date;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS cpf text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS rg text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS address text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS city text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS school text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS school_shift text;
+    ALTER TABLE arabesque.admin_general_students ADD COLUMN IF NOT EXISTS photo_webp bytea;
     CREATE INDEX IF NOT EXISTS admin_general_students_name_idx ON arabesque.admin_general_students (lower(student_name));
     CREATE INDEX IF NOT EXISTS admin_general_students_class_idx ON arabesque.admin_general_students (class_id);
   `);
@@ -34538,7 +34546,10 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
   try {
     await ensureArabesqueGeneralManagementSchema();
     const [students, classes] = await Promise.all([
-      pool.query(`SELECT s.id, s.source_lead_id AS "sourceLeadId", s.student_name AS "studentName", s.student_age AS age,
+      pool.query(`SELECT s.id, s.source_lead_id AS "sourceLeadId", s.student_name AS "studentName",
+        COALESCE(EXTRACT(YEAR FROM age(current_date, s.birth_date))::int, s.student_age)::int AS age,
+        s.birth_date AS "birthDate", s.cpf, s.rg, s.address, s.city, s.school, s.school_shift AS "schoolShift",
+        (s.photo_webp IS NOT NULL) AS "hasPhoto",
         s.modality, s.responsible_name AS "responsibleName", s.contact_phone AS phone, s.class_id AS "classId",
         c.name AS "className", s.source_page_path AS "sourcePagePath", s.created_at AS "createdAt",
         CASE WHEN s.source_lead_id IS NULL THEN 'Cadastro manual' ELSE COALESCE(l.status, 'Cadastro Plano TOP') END AS status
@@ -34569,12 +34580,23 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
     await ensureArabesqueGeneralManagementSchema();
     const studentName = String(req.body?.studentName || '').trim().slice(0, 120);
     const responsibleName = String(req.body?.responsibleName || '').trim().slice(0, 120);
-    const age = Number(req.body?.age);
+    let age = Number(req.body?.age);
     const modality = String(req.body?.modality || '').trim();
     const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 11);
     const classId = String(req.body?.classId || '').trim();
+    const birthDate = String(req.body?.birthDate || '').trim();
+    const cpf = String(req.body?.cpf || '').replace(/\D/g, '').slice(0, 11);
+    const rg = String(req.body?.rg || '').trim().slice(0, 30);
+    const address = String(req.body?.address || '').trim().slice(0, 250);
+    const city = String(req.body?.city || '').trim().slice(0, 100);
+    const school = String(req.body?.school || '').trim().slice(0, 150);
+    const schoolShift = String(req.body?.schoolShift || '').trim().slice(0, 40);
+    const photoWebp = parseArabesqueStudentWebp(req.body?.photoWebp);
+    const calculatedAge = birthDate ? arabesqueAgeFromBirthDate(birthDate) : null;
+    const validBirthDate = !birthDate || calculatedAge !== null;
+    if (birthDate && calculatedAge !== null) age = calculatedAge;
     if (studentName.length < 2 || responsibleName.length < 2 || !Number.isInteger(age) || age < 1 || age > 99
-      || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality) || !/^\d{10,11}$/.test(phone)) {
+      || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality) || !/^\d{10,11}$/.test(phone) || !validBirthDate) {
       res.status(400).json({ success: false, error: 'Confira nome, idade, modalidade, responsável e telefone.' });
       return;
     }
@@ -34586,15 +34608,108 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
     const duplicate = await pool.query(`SELECT id FROM arabesque.admin_general_students WHERE lower(btrim(student_name))=lower($1) AND contact_phone=$2 LIMIT 1`, [studentName, phone]);
     if (duplicate.rowCount) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
     const result = await pool.query(`INSERT INTO arabesque.admin_general_students
-      (id, student_name, student_age, modality, responsible_name, contact_phone, class_id, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-      RETURNING id, student_name AS "studentName", student_age AS age, modality,
+      (id, student_name, student_age, birth_date, cpf, rg, address, city, school, school_shift, photo_webp, modality, responsible_name, contact_phone, class_id, created_by)
+      VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+      RETURNING id, student_name AS "studentName", student_age AS age, birth_date AS "birthDate", modality,
         responsible_name AS "responsibleName", contact_phone AS phone, class_id AS "classId", created_at AS "createdAt"`,
-    [crypto.randomUUID(), studentName, age, modality, responsibleName, phone, classId || null, arabesqueAdminIdFromClaims(claims)]);
+    [crypto.randomUUID(), studentName, age, birthDate || null, cpf || null, rg || null, address || null, city || null, school || null, schoolShift || null, photoWebp, modality, responsibleName, phone, classId || null, arabesqueAdminIdFromClaims(claims)]);
     res.status(201).json({ success: true, student: result.rows[0] });
   } catch (error) {
     console.error('Arabesque general student create failed:', error?.message || error);
-    res.status(503).json({ success: false, error: 'Não foi possível salvar a aluna agora.' });
+    res.status(error?.statusCode || 503).json({ success: false, error: error?.statusCode ? error.message : 'Não foi possível salvar a aluna agora.' });
+  }
+});
+
+function parseArabesqueStudentWebp(value) {
+  if (!value) return null;
+  const encoded = String(value).replace(/^data:image\/webp;base64,/i, '');
+  if (encoded.length > 3_000_000) throw Object.assign(new Error('A foto ficou maior que o limite permitido.'), { statusCode: 413 });
+  const image = Buffer.from(encoded, 'base64');
+  if (image.length < 16 || image.length > 2_000_000 || image.toString('ascii', 0, 4) !== 'RIFF' || image.toString('ascii', 8, 12) !== 'WEBP') {
+    throw Object.assign(new Error('Envie uma foto WebP processada pelo formulário.'), { statusCode: 400 });
+  }
+  return image;
+}
+
+function arabesqueAgeFromBirthDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+  if (!match) return null;
+  const [, yearText, monthText, dayText] = match;
+  const year = Number(yearText), month = Number(monthText), day = Number(dayText);
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  if (parsed.getUTCFullYear() !== year || parsed.getUTCMonth() !== month - 1 || parsed.getUTCDate() !== day) return null;
+  const todayParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+  const today = Object.fromEntries(todayParts.map(part => [part.type, Number(part.value)]));
+  let age = today.year - year;
+  if (today.month < month || (today.month === month && today.day < day)) age--;
+  return age >= 1 && age <= 99 ? age : null;
+}
+
+app.get('/api/arabesque/admin/general-management/students/:studentId/photo', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const found = await pool.query('SELECT photo_webp FROM arabesque.admin_general_students WHERE id=$1 AND photo_webp IS NOT NULL', [String(req.params.studentId || '')]);
+    if (!found.rowCount) { res.status(404).json({ success: false, error: 'Foto não encontrada.' }); return; }
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.send(found.rows[0].photo_webp);
+  } catch (error) {
+    console.error('Arabesque student photo read failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar a foto.' });
+  }
+});
+
+app.put('/api/arabesque/admin/general-management/students/:studentId', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const studentId = String(req.params.studentId || '').slice(0, 120);
+    const studentName = String(req.body?.studentName || '').trim().slice(0, 120);
+    const responsibleName = String(req.body?.responsibleName || '').trim().slice(0, 120);
+    let age = Number(req.body?.age);
+    const modality = String(req.body?.modality || '').trim();
+    const phone = String(req.body?.phone || '').replace(/\D/g, '').slice(0, 11);
+    const classId = String(req.body?.classId || '').trim();
+    const birthDate = String(req.body?.birthDate || '').trim();
+    const cpf = String(req.body?.cpf || '').replace(/\D/g, '').slice(0, 11);
+    const rg = String(req.body?.rg || '').trim().slice(0, 30);
+    const address = String(req.body?.address || '').trim().slice(0, 250);
+    const city = String(req.body?.city || '').trim().slice(0, 100);
+    const school = String(req.body?.school || '').trim().slice(0, 150);
+    const schoolShift = String(req.body?.schoolShift || '').trim().slice(0, 40);
+    const photoWebp = parseArabesqueStudentWebp(req.body?.photoWebp);
+    const calculatedAge = birthDate ? arabesqueAgeFromBirthDate(birthDate) : null;
+    const validBirthDate = !birthDate || calculatedAge !== null;
+    if (birthDate && calculatedAge !== null) age = calculatedAge;
+    if (!studentId || studentName.length < 2 || responsibleName.length < 2 || !Number.isInteger(age) || age < 1 || age > 99
+      || !['Ballet', 'Jazz', 'Ballet e Jazz'].includes(modality) || !/^\d{10,11}$/.test(phone) || !validBirthDate) {
+      res.status(400).json({ success: false, error: 'Confira os dados pessoais, responsável e telefone.' });
+      return;
+    }
+    if (classId) {
+      const classResult = await pool.query(`SELECT c.capacity, count(s.id) FILTER (WHERE s.id <> $2)::int AS enrolled
+        FROM arabesque.admin_general_classes c LEFT JOIN arabesque.admin_general_students s ON s.class_id=c.id
+        WHERE c.id=$1 GROUP BY c.id`, [classId, studentId]);
+      if (!classResult.rowCount) { res.status(400).json({ success: false, error: 'Selecione uma turma válida.' }); return; }
+      if (classResult.rows[0].enrolled >= classResult.rows[0].capacity) { res.status(409).json({ success: false, error: 'Essa turma já está sem vagas.' }); return; }
+    }
+    const result = await pool.query(`UPDATE arabesque.admin_general_students SET
+      student_name=$2, student_age=$3, birth_date=$4::date, cpf=$5, rg=$6, address=$7, city=$8,
+      school=$9, school_shift=$10, photo_webp=COALESCE($11, photo_webp), modality=$12,
+      responsible_name=$13, contact_phone=$14, class_id=$15, updated_at=now()
+      WHERE id=$1
+      RETURNING id, source_lead_id AS "sourceLeadId", student_name AS "studentName", student_age AS age,
+        birth_date AS "birthDate", cpf, rg, address, city, school, school_shift AS "schoolShift",
+        (photo_webp IS NOT NULL) AS "hasPhoto", modality, responsible_name AS "responsibleName",
+        contact_phone AS phone, class_id AS "classId", updated_at AS "updatedAt"`,
+    [studentId, studentName, age, birthDate || null, cpf || null, rg || null, address || null, city || null, school || null, schoolShift || null, photoWebp, modality, responsibleName, phone, classId || null]);
+    if (!result.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
+    res.json({ success: true, student: result.rows[0] });
+  } catch (error) {
+    console.error('Arabesque student update failed:', error?.message || error);
+    res.status(error?.statusCode || 503).json({ success: false, error: error?.statusCode ? error.message : 'Não foi possível atualizar o cadastro.' });
   }
 });
 
