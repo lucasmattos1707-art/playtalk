@@ -34508,6 +34508,13 @@ async function ensureArabesqueGeneralManagementSchema() {
     CREATE INDEX IF NOT EXISTS admin_general_students_class_idx ON arabesque.admin_general_students (class_id);
   `);
   await pool.query(`
+    DELETE FROM arabesque.admin_general_students s
+    USING arabesque.top_2027_leads l
+    WHERE s.source_lead_id = l.id
+      AND lower(btrim(l.responsible_name)) = 'teste'
+      AND l.created_at <= now() - interval '10 minutes'
+  `);
+  await pool.query(`
     INSERT INTO arabesque.admin_general_students
       (id, source_lead_id, student_name, student_age, modality, responsible_name, contact_phone, source_page_path, created_at, updated_at)
     SELECT 'lead:' || l.id, l.id, l.student_name, l.student_age, l.modality, l.responsible_name, l.contact_phone,
