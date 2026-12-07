@@ -34556,7 +34556,7 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
         (s.photo_webp IS NOT NULL) AS "hasPhoto",
         s.modality, s.responsible_name AS "responsibleName", s.contact_phone AS phone, s.class_id AS "classId",
         c.name AS "className", s.source_page_path AS "sourcePagePath", s.created_at AS "createdAt",
-        CASE WHEN s.source_lead_id IS NULL THEN 'Cadastro manual' ELSE COALESCE(l.status, 'Cadastro Plano TOP') END AS status
+        CASE WHEN s.source_lead_id IS NULL THEN 'Convertido' ELSE COALESCE(l.status, 'Cadastro Plano TOP') END AS status
         FROM arabesque.admin_general_students s
         LEFT JOIN arabesque.admin_general_classes c ON c.id = s.class_id
         LEFT JOIN arabesque.top_2027_leads l ON l.id = s.source_lead_id
