@@ -34519,12 +34519,16 @@ function arabesqueStudentAgeFromRegistration(data) {
 
 function arabesqueStudentRegistrationShape(row) {
   const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
+  const publicRegistrationData = { ...registrationData };
+  if (registrationData.step7?.attachments) {
+    publicRegistrationData.step7 = { ...registrationData.step7, attachments: registrationData.step7.attachments.map(({ id, name, mimeType, size }) => ({ id, name, mimeType, size })) };
+  }
   const registrationAuthorizations = decryptArabesqueStudentForm(row.registration_authorizations_encrypted);
-  const studentFields = registrationData.step4 || {};
-  const studentDocs = registrationData.step7 || {};
+  const studentFields = publicRegistrationData.step4 || {};
+  const studentDocs = publicRegistrationData.step7 || {};
   const responsible1 = registrationData.step1 || {};
   return {
-    registrationData,
+    registrationData: publicRegistrationData,
     registrationAuthorizations,
     birthDate: studentFields.birthDate || row.birthDate || row.birth_date || null,
     age: arabesqueStudentAgeFromRegistration(registrationData) ?? row.student_age ?? row.age ?? null,
@@ -34692,6 +34696,33 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
   }
 });
 
+app.get('/api/arabesque/admin/general-management/students/:studentId/registration-documents/:documentId', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const studentId = String(req.params.studentId || '').slice(0, 120);
+    const documentId = String(req.params.documentId || '').slice(0, 80);
+    const result = await pool.query('SELECT registration_data_encrypted FROM arabesque.admin_general_students WHERE id=$1 LIMIT 1', [studentId]);
+    if (!result.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
+    const registrationData = decryptArabesqueStudentForm(result.rows[0].registration_data_encrypted);
+    const attachment = (registrationData.step7?.attachments || []).find(item => item.id === documentId);
+    if (!attachment) { res.status(404).json({ success: false, error: 'Documento não encontrado.' }); return; }
+    const content = Buffer.from(String(attachment.data || ''), 'base64');
+    if (!content.length || content.length > 8 * 1024 * 1024 || !['application/pdf','image/webp'].includes(attachment.mimeType)) {
+      res.status(404).json({ success: false, error: 'Documento indisponível.' }); return;
+    }
+    res.setHeader('Cache-Control', 'no-store, private, max-age=0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Type', attachment.mimeType);
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(String(attachment.name || 'documento').slice(0,180))}`);
+    res.send(content);
+  } catch (error) {
+    console.error('Arabesque student registration document download failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível abrir o documento agora.' });
+  }
+});
+
 app.post('/api/arabesque/admin/general-management/students/:studentId/public-form-link', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
@@ -34761,6 +34792,31 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
     arabesqueStudentFormKey();
     await ensureArabesqueGeneralManagementSchema();
     const data = arabesqueCleanRegistrationStep(step, req.body?.data);
+    if (req.body?.attachments !== undefined && step !== 7) {
+      res.status(400).json({ success: false, error: 'Os anexos só podem ser enviados na etapa de documentos.' }); return;
+    }
+    const newAttachments = [];
+    if (step === 7 && Array.isArray(req.body?.attachments)) {
+      if (req.body.attachments.length > 5) { res.status(413).json({ success: false, error: 'Envie no máximo cinco arquivos por vez.' }); return; }
+      for (const attachment of req.body.attachments) {
+        const name = String(attachment?.name || 'documento').replace(/[\\/\u0000-\u001f]/g, '_').slice(0, 180);
+        const mimeType = String(attachment?.mimeType || '').toLowerCase();
+        const encoded = String(attachment?.data || '');
+        if (!['application/pdf','image/webp'].includes(mimeType) || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+          res.status(400).json({ success: false, error: 'Envie somente documentos PDF ou fotos WebP.' }); return;
+        }
+        const content = Buffer.from(encoded, 'base64');
+        if (!content.length || content.length > 8 * 1024 * 1024) {
+          res.status(413).json({ success: false, error: 'Cada arquivo pode ter no máximo 8 MB.' }); return;
+        }
+        const validPdf = mimeType === 'application/pdf' && content.subarray(0,5).toString('ascii') === '%PDF-';
+        const validWebp = mimeType === 'image/webp' && content.subarray(0,4).toString('ascii') === 'RIFF' && content.subarray(8,12).toString('ascii') === 'WEBP';
+        if (!validPdf && !validWebp) { res.status(400).json({ success: false, error: 'O conteúdo do arquivo não corresponde ao formato informado.' }); return; }
+        newAttachments.push({ id: crypto.randomUUID(), name, mimeType, size: content.length, data: content.toString('base64') });
+      }
+    } else if (step === 7 && req.body?.attachments !== undefined && !Array.isArray(req.body.attachments)) {
+      res.status(400).json({ success: false, error: 'A lista de documentos não é válida.' }); return;
+    }
     const photos = req.body?.photos && typeof req.body.photos === 'object' ? req.body.photos : {};
     const documentPhoto = step === 2 ? parseArabesqueStudentWebp(photos.document) : null;
     const responsiblePhoto = step === 3 ? parseArabesqueStudentWebp(photos.responsible) : null;
@@ -34804,7 +34860,10 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
         consentVersion: 'arabesque-student-registration-2026-12-v1', payloadSha256: signerDigest, requestFingerprint };
     }
     const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
-    registrationData[`step${step}`] = data;
+    const previousStepData = registrationData[`step${step}`] || {};
+    registrationData[`step${step}`] = step === 7
+      ? { ...previousStepData, ...data, attachments: [...(previousStepData.attachments || []), ...newAttachments] }
+      : data;
     const encryptedData = encryptArabesqueStudentForm(registrationData);
     await client.query(`UPDATE arabesque.admin_general_students SET registration_data_encrypted=$2,
       responsible_name=COALESCE(NULLIF($3,''),responsible_name), contact_phone=COALESCE(NULLIF($4,''),contact_phone),
@@ -34820,7 +34879,8 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
     await client.query(`UPDATE arabesque.admin_general_student_form_links SET step_progress=GREATEST(step_progress,$2),updated_at=now() WHERE student_id=$1`, [row.student_id, step]);
     const next = await client.query('SELECT step_progress FROM arabesque.admin_general_student_form_links WHERE student_id=$1', [row.student_id]);
     await client.query('COMMIT');
-    res.json({ success: true, stepProgress: Number(next.rows[0]?.step_progress || step) });
+    const savedAttachments = step === 7 ? (registrationData.step7.attachments || []).map(({ id, name, mimeType, size }) => ({ id, name, mimeType, size })) : undefined;
+    res.json({ success: true, stepProgress: Number(next.rows[0]?.step_progress || step), ...(savedAttachments ? { attachments: savedAttachments } : {}) });
   } catch (error) {
     await client.query('ROLLBACK').catch(() => {});
     console.error('Arabesque public student form step save failed:', error?.message || error);
