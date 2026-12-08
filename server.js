@@ -34581,7 +34581,7 @@ async function arabesqueHasDuplicateStudentContact(studentName, phone, excludeId
 
 const ARABESQUE_STUDENT_FORM_STEP_FIELDS = {
   1: new Set(['responsible1Name','responsible1Relationship','responsible1Cpf','responsible1BirthDate','responsible1Phone','responsible1Email','responsible1Profession']),
-  2: new Set(['responsible2Name','responsible2Relationship','responsible2Cpf','responsible2Phone','responsible2Email','responsible2Profession']),
+  2: new Set(['responsible2Name','responsible2Relationship','responsible2Cpf','responsible2Phone','responsible2Email','responsible2Profession','secondResponsibleChoice','skipSecondResponsible']),
   3: new Set(),
   4: new Set(['studentName','birthDate','age','cpf','rg','address','city','school','schoolShift','modality']),
   5: new Set(['financialResponsibleName','financialRelationship','financialCpf','financialPhone','paymentDayPreference','billingEmail','billingAddress']),
@@ -34602,6 +34602,39 @@ function arabesqueCleanRegistrationStep(step, value) {
     cleaned[key] = item;
   }
   return cleaned;
+}
+
+function arabesqueRegistrationRequiredStep(registrationData, { hasDocumentPhoto = false, hasResponsiblePhoto = false } = {}) {
+  const step1 = registrationData?.step1 || {};
+  const responsibleName = String(step1.responsible1Name || '').trim();
+  if (responsibleName.split(/\s+/).filter(Boolean).length < 2) return { step: 1, error: 'Informe o nome e sobrenome do responsável principal.' };
+  if (String(step1.responsible1Cpf || '').replace(/\D/g, '').length !== 11) return { step: 1, error: 'Informe o CPF do responsável principal com 11 números.' };
+  const birthDate = String(step1.responsible1BirthDate || '').trim();
+  const birth = /^\d{4}-\d{2}-\d{2}$/.test(birthDate) ? new Date(`${birthDate}T12:00:00`) : null;
+  if (!birth || Number.isNaN(birth.getTime()) || birth.toISOString().slice(0, 10) !== birthDate) return { step: 1, error: 'Informe uma data de nascimento válida para o responsável principal.' };
+  let age = new Date().getFullYear() - birth.getFullYear();
+  const now = new Date();
+  if (now.getMonth() < birth.getMonth() || (now.getMonth() === birth.getMonth() && now.getDate() < birth.getDate())) age--;
+  if (age < 18) return { step: 1, error: 'O responsável legal precisa ter pelo menos 18 anos.' };
+  if (String(step1.responsible1Phone || '').replace(/\D/g, '').length < 10) return { step: 1, error: 'Informe um WhatsApp com pelo menos 10 números.' };
+  if (!hasDocumentPhoto) return { step: 1, error: 'Faça a foto frontal do documento do responsável para continuar.' };
+
+  const step2 = registrationData?.step2 || {};
+  const secondChoice = String(step2.secondResponsibleChoice || step1.secondResponsibleChoice || '').toLowerCase();
+  const secondSkipped = secondChoice === 'no' || step2.skipSecondResponsible === 'true' || step2.skipSecondResponsible === true;
+  if (secondChoice === 'yes' || (!secondSkipped && (String(step2.responsible2Name || '').trim() || String(step2.responsible2Cpf || '').trim()))) {
+    if (String(step2.responsible2Name || '').trim().split(/\s+/).filter(Boolean).length < 2) return { step: 2, error: 'Informe o nome e sobrenome do segundo responsável.' };
+    if (String(step2.responsible2Cpf || '').replace(/\D/g, '').length !== 11) return { step: 2, error: 'Informe o CPF do segundo responsável com 11 números.' };
+  }
+  if (!hasResponsiblePhoto) return { step: 3, error: 'Faça a foto frontal do responsável para continuar.' };
+
+  const step4 = registrationData?.step4 || {};
+  if (String(step4.studentName || '').trim().split(/\s+/).filter(Boolean).length < 2) return { step: 4, error: 'Informe o nome e sobrenome da aluna.' };
+  if (!['Ballet', 'Jazz', 'Ballet e Jazz'].includes(String(step4.modality || ''))) return { step: 4, error: 'Selecione uma modalidade para a aluna.' };
+
+  const step5 = registrationData?.step5 || {};
+  if (String(step5.financialResponsibleName || '').trim().split(/\s+/).filter(Boolean).length < 2) return { step: 5, error: 'Informe quem ficará responsável pelo financeiro.' };
+  return null;
 }
 
 async function ensureArabesqueGeneralManagementSchema() {
@@ -35010,45 +35043,56 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
     }
     await client.query('BEGIN');
     const found = await client.query(`SELECT l.student_id, l.step_progress, s.registration_data_encrypted,
-      s.responsible_name, s.contact_phone, s.responsible_document_webp_encrypted, s.responsible_photo_webp_encrypted
+      s.registration_authorizations_encrypted, s.responsible_name, s.contact_phone,
+      s.responsible_document_webp_encrypted, s.responsible_photo_webp_encrypted
       FROM arabesque.admin_general_student_form_links l
       JOIN arabesque.admin_general_students s ON s.id=l.student_id
       WHERE l.token_hash=$1 FOR UPDATE OF l,s`, [arabesqueStudentFormTokenHash(token)]);
     if (!found.rowCount) { await client.query('ROLLBACK'); res.status(404).json({ success: false, error: 'Este link não existe ou foi atualizado pelo Studio.' }); return; }
     const row = found.rows[0], progress = Number(row.step_progress || 0);
-    if (step > progress + 1) { await client.query('ROLLBACK'); res.status(409).json({ success: false, error: 'Conclua a etapa anterior para continuar.' }); return; }
-    if (step === 1 && String(data.responsible1Name || '').trim().length < 3) {
-      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Informe o nome completo do responsável 1.' }); return;
+    if (step > progress + 1) { await client.query('ROLLBACK'); res.status(409).json({ success: false, error: 'Conclua a etapa anterior para continuar.', step: Math.min(8, progress + 1) }); return; }
+    const savedRegistrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
+    const stepName = value => String(value || '').trim().split(/\s+/).filter(Boolean).length;
+    const invalid = (message, invalidStep = step) => { client.query('ROLLBACK').catch(() => {}); res.status(400).json({ success: false, error: message, step: invalidStep }); };
+    if (step === 1) {
+      if (stepName(data.responsible1Name) < 2) return invalid('Informe o nome e sobrenome do responsável principal.');
+      if (String(data.responsible1Cpf || '').replace(/\D/g, '').length !== 11) return invalid('Informe o CPF do responsável principal com 11 números.');
+      const rawBirth = String(data.responsible1BirthDate || ''), birth = /^\d{4}-\d{2}-\d{2}$/.test(rawBirth) ? new Date(`${rawBirth}T12:00:00`) : null;
+      if (!birth || Number.isNaN(birth.getTime())) return invalid('Informe uma data de nascimento válida para o responsável principal.');
+      let age = new Date().getFullYear() - birth.getFullYear(); const today = new Date();
+      if (today.getMonth() < birth.getMonth() || (today.getMonth() === birth.getMonth() && today.getDate() < birth.getDate())) age--;
+      if (age < 18) return invalid('O responsável legal precisa ter pelo menos 18 anos.');
+      if (String(data.responsible1Phone || '').replace(/\D/g, '').length < 10) return invalid('Informe um WhatsApp com pelo menos 10 números.');
     }
-    if (step === 4 && String(data.studentName || '').trim().length < 2) {
-      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Informe o nome completo da aluna.' }); return;
+    if (step === 2) {
+      const choice = String(data.secondResponsibleChoice || '').toLowerCase();
+      if (!['yes', 'no'].includes(choice)) return invalid('Escolha se deseja adicionar um segundo responsável.');
+      if (choice === 'yes' || data.responsible2Name || data.responsible2Cpf) {
+        if (stepName(data.responsible2Name) < 2) return invalid('Informe o nome e sobrenome do segundo responsável.');
+        if (String(data.responsible2Cpf || '').replace(/\D/g, '').length !== 11) return invalid('Informe o CPF do segundo responsável com 11 números.');
+      }
     }
-    if (step === 4 && data.modality && !['Ballet','Jazz','Ballet e Jazz'].includes(data.modality)) {
-      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Selecione uma modalidade válida.' }); return;
-    }
+    if (step === 4 && stepName(data.studentName) < 2) return invalid('Informe o nome e sobrenome da aluna.');
+    if (step === 4 && !['Ballet','Jazz','Ballet e Jazz'].includes(String(data.modality || ''))) return invalid('Selecione uma modalidade válida.');
+    if (step === 5 && stepName(data.financialResponsibleName) < 2) return invalid('Informe quem ficará responsável pelo financeiro.');
     if (step === 1 && !documentPhoto && !row.responsible_document_webp_encrypted) {
-      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Faça a foto frontal do documento do responsável 1 para continuar.' }); return;
+      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Faça a foto frontal do documento do responsável para continuar.', step: 1 }); return;
     }
     if (step === 3 && !responsiblePhoto && !row.responsible_photo_webp_encrypted) {
-      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Faça a foto frontal do responsável 1 para continuar.' }); return;
+      await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Faça a foto frontal do responsável para continuar.', step: 3 }); return;
     }
     if (step === 8) {
-      const signer = String(data.signatureFullName || '').trim();
-      if (data.privacyConsent !== 'true' || data.signatureConsent !== 'true' || signer.length < 3) {
-        await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Confirme os consentimentos e digite seu nome completo.' }); return;
+      const decisions = decryptArabesqueStudentForm(row.registration_authorizations_encrypted);
+      const keys = ['image','events','pickup'];
+      if (!keys.every(key => typeof decisions[key]?.decision === 'boolean')) {
+        return invalid('Responda às três autorizações antes de concluir.', 8);
       }
-      const signerDigest = crypto.createHash('sha256').update(arabesqueCanonicalJson(data)).digest('hex');
-      const auditKey = crypto.createHmac('sha256', arabesqueStudentFormKey()).update('arabesque-student-form-audit-v1').digest();
-      const requestFingerprint = crypto.createHmac('sha256', auditKey)
-        .update(`${String(req.ip || '').slice(0,120)}|${String(req.headers['user-agent'] || '').slice(0,300)}`).digest('hex');
-      data.signatureEvidence = { signedAt: new Date().toISOString(), signerName: signer,
-        consentVersion: 'arabesque-student-registration-2026-12-v1', payloadSha256: signerDigest, requestFingerprint };
     }
     const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
     const previousStepData = registrationData[`step${step}`] || {};
     registrationData[`step${step}`] = step === 7
       ? { ...previousStepData, ...data, attachments: [...(previousStepData.attachments || []), ...newAttachments] }
-      : data;
+      : step === 8 ? { ...previousStepData, ...data } : data;
     const encryptedData = encryptArabesqueStudentForm(registrationData);
     await client.query(`UPDATE arabesque.admin_general_students SET registration_data_encrypted=$2,
       student_name=CASE WHEN $3<>'' THEN $3 ELSE student_name END,
@@ -35075,13 +35119,13 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
 app.put('/api/arabesque/public/student-registration/:token/authorization/:key', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, private, max-age=0');
   const token = String(req.params.token || ''), key = String(req.params.key || '');
-  const allowed = new Set(['participation','image','events','pickup']);
+  const allowed = new Set(['image','events','pickup']);
   const decision = req.body?.decision;
   if (!/^\d{32}$/.test(token) || !allowed.has(key) || typeof decision !== 'boolean') {
     res.status(400).json({ success: false, error: 'A autorização não é válida.' }); return;
   }
-  if ((key === 'participation' && decision !== true) || req.body?.legalConfirmation !== true) {
-    res.status(400).json({ success: false, error: 'Confirme a responsabilidade legal. A participação nas aulas é necessária.' }); return;
+  if (req.body?.legalConfirmation !== true) {
+    res.status(400).json({ success: false, error: 'Confirme que você é responsável legal.' }); return;
   }
   try {
     arabesqueStudentFormKey();
@@ -35089,12 +35133,23 @@ app.put('/api/arabesque/public/student-registration/:token/authorization/:key', 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      const found = await client.query(`SELECT s.id,s.registration_authorizations_encrypted,l.step_progress
+      const found = await client.query(`SELECT s.id,s.registration_authorizations_encrypted,s.registration_data_encrypted,
+        s.responsible_document_webp_encrypted,s.responsible_photo_webp_encrypted,l.step_progress
         FROM arabesque.admin_general_student_form_links l JOIN arabesque.admin_general_students s ON s.id=l.student_id
         WHERE l.token_hash=$1 FOR UPDATE OF l,s`, [arabesqueStudentFormTokenHash(token)]);
       if (!found.rowCount) { await client.query('ROLLBACK'); res.status(404).json({ success: false, error: 'Este link não existe ou foi atualizado pelo Studio.' }); return; }
-      if (Number(found.rows[0].step_progress) < 8) { await client.query('ROLLBACK'); res.status(409).json({ success: false, error: 'Finalize os dados da ficha antes das autorizações.' }); return; }
-      const authorizations = decryptArabesqueStudentForm(found.rows[0].registration_authorizations_encrypted);
+      const row = found.rows[0];
+      const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
+      const missing = arabesqueRegistrationRequiredStep(registrationData, {
+        hasDocumentPhoto: Boolean(row.responsible_document_webp_encrypted),
+        hasResponsiblePhoto: Boolean(row.responsible_photo_webp_encrypted)
+      });
+      if (missing) { await client.query('ROLLBACK'); res.status(409).json({ success: false, error: missing.error, step: missing.step }); return; }
+      if (Number(row.step_progress) < 7) {
+        const targetStep = Math.max(1, Math.min(7, Number(row.step_progress) + 1));
+        await client.query('ROLLBACK'); res.status(409).json({ success: false, error: 'Conclua os dados obrigatórios da ficha antes das autorizações.', step: targetStep }); return;
+      }
+      const authorizations = decryptArabesqueStudentForm(row.registration_authorizations_encrypted);
       authorizations[key] = { decision, legalConfirmation: true,
         confirmationText: 'Entendo que sou responsável legal e confirmo que as informações são verdadeiras.',
         confirmedAt: new Date().toISOString() };
