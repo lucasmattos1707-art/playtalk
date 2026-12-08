@@ -34936,15 +34936,15 @@ app.post('/api/arabesque/public/student-registration/:token/verify-photo', async
       res.status(503).json({ approved: false, error: 'A verificação de fotos não está disponível agora. Tente novamente em instantes.' }); return;
     }
     const imagePurpose = type === 'document'
-      ? 'Verifique se é uma foto legível da frente de um documento oficial de identidade brasileiro, como RG ou CNH. Não leia, transcreva nem retorne nenhum dado pessoal do documento.'
-      : 'Verifique se é uma fotografia frontal de uma pessoa, com o rosto visível e suficientemente nítido. Não identifique a pessoa nem infira características pessoais.';
+      ? 'PASSO 1 — DOCUMENTO: use um critério muito permissivo. Aprove se houver qualquer indício visual plausível de um documento, carteira ou cartão de identidade, inclusive RG ou CNH parcialmente visível, cortado, inclinado, desfocado, com reflexo ou com baixa iluminação. Não exija texto legível, foto identificável, documento inteiro nem qualidade perfeita. Reprove somente se estiver claramente visível que a imagem não contém documento nem algo que pareça um documento. Se houver dúvida, aprove. Não leia, transcreva nem retorne dados pessoais.'
+      : 'PASSO 3 — FOTO HUMANA: use um critério muito permissivo. Aprove se houver qualquer indício visual plausível de uma pessoa, rosto ou parte do corpo humano, mesmo que esteja parcial, cortado, pequeno, desfocado, de perfil, em grupo ou ao fundo. Não exija rosto centralizado, pose frontal perfeita nem alta qualidade. Reprove somente se estiver claramente visível que não há nenhuma pessoa na imagem. Se houver dúvida, aprove. Não identifique a pessoa nem infira características pessoais.';
     const result = await requestOpenAiJsonPayload('', {
       model: OPENAI_CHAT_FAST_MODEL,
       store: false,
       timeoutMs: 45000,
       maxOutputTokens: 120,
       input: [{ role: 'user', content: [
-        { type: 'input_text', text: `Você valida imagens para um formulário de matrícula. ${imagePurpose} Aprove somente se a imagem corresponder claramente ao tipo solicitado e estiver utilizável. Reprove objetos, capturas sem relação, imagem vazia ou ilegível. Responda somente com o formato estruturado solicitado; não descreva nem revele dados visíveis.` },
+        { type: 'input_text', text: `Você valida imagens para um formulário de matrícula. A prioridade é evitar falsos bloqueios: aplique o menor limiar possível e aprove qualquer evidência mínima plausível do tipo solicitado. Só reprove quando a imagem claramente não corresponder. ${imagePurpose} Responda somente com o formato estruturado solicitado; não descreva nem revele dados visíveis.` },
         { type: 'input_image', image_url: `data:image/webp;base64,${image.toString('base64')}` }
       ]}],
       textFormat: { type: 'json_schema', name: 'arabesque_photo_check', strict: true, schema: {
