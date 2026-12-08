@@ -34551,6 +34551,22 @@ function arabesqueStudentRegistrationShape(row) {
   };
 }
 
+function arabesqueMaskStudentRegistrationValue(value) {
+  if (typeof value === 'string' || typeof value === 'number') {
+    const text = String(value);
+    if (!text) return text;
+    if (text.length === 1) return '•';
+    const visible = Math.ceil(text.length / 2);
+    return `${text.slice(0, visible)}${'•'.repeat(text.length - visible)}`;
+  }
+  if (typeof value === 'boolean') return '•••';
+  if (Array.isArray(value)) return value.map(arabesqueMaskStudentRegistrationValue);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value)
+    .filter(([key]) => key !== 'data')
+    .map(([key, item]) => [key, arabesqueMaskStudentRegistrationValue(item)]));
+}
+
 async function arabesqueHasDuplicateStudentContact(studentName, phone, excludeId = '') {
   if (!phone) return false;
   const result = await pool.query(`SELECT id, contact_phone, registration_data_encrypted
@@ -34706,7 +34722,6 @@ async function ensureArabesqueGeneralManagementSchema() {
 app.get('/api/arabesque/admin/general-management', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
-  const canDecrypt = arabesqueAdminCanDecryptStudentForms(claims);
   try {
     await ensureArabesqueGeneralManagementSchema();
     const [students, classes] = await Promise.all([
@@ -34732,21 +34747,10 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
         GROUP BY c.id ORDER BY lower(c.name) ASC`)
     ]);
     const hydratedStudents = students.rows.map((row) => {
-      const registration = canDecrypt ? arabesqueStudentRegistrationShape(row) : {
-        registrationData: null, registrationAuthorizations: null,
-        hasResponsibleDocumentPhoto: false, hasDocumentPhoto: false, hasResponsiblePhoto: false,
-        birthDate: null, cpf: null, rg: null, address: null, city: null, school: null,
-        schoolShift: null, responsibleName: null, phone: null
-      };
+      const registration = arabesqueStudentRegistrationShape(row);
       const { registration_data_encrypted, registration_authorizations_encrypted,
         responsible_document_webp_encrypted, responsible_photo_webp_encrypted, ...publicRow } = row;
-      if (!canDecrypt) {
-        for (const key of ['birthDate','cpf','rg','address','city','school','schoolShift','responsibleName','phone']) delete publicRow[key];
-        publicRow.hasPhoto = false;
-        publicRow.canDecryptRegistration = false;
-      } else {
-        publicRow.canDecryptRegistration = true;
-      }
+      publicRow.canDecryptRegistration = true;
       return { ...publicRow, ...registration };
     });
     res.setHeader('Cache-Control', 'no-store');
@@ -34760,7 +34764,6 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
 app.get('/api/arabesque/admin/general-management/students/:studentId/registration-documents/:documentId', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
-  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'Esta ficha está protegida para visualização da Kelly.' }); return; }
   try {
     await ensureArabesqueGeneralManagementSchema();
     const studentId = String(req.params.studentId || '').slice(0, 120);
@@ -34803,8 +34806,22 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/registratio
     if (!found.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
     const row = found.rows[0];
     if (!arabesqueAdminCanDecryptStudentForms(claims)) {
+      const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
+      const maskedData = arabesqueMaskStudentRegistrationValue(registrationData);
+      if (Array.isArray(registrationData.step7?.attachments)) {
+        maskedData.step7 = { ...(maskedData.step7 || {}), attachments: registrationData.step7.attachments.map(file => ({
+          id: file.id, name: arabesqueMaskStudentRegistrationValue(String(file.name || 'documento')),
+          mimeType: file.mimeType, size: '•••'
+        })) };
+      }
       res.setHeader('Cache-Control', 'no-store, private, max-age=0');
-      res.json({ success: true, protected: true, student: { id: row.id, studentName: row.studentName, className: row.className } });
+      res.json({ success: true, protected: true, student: {
+        id: row.id, studentName: arabesqueMaskStudentRegistrationValue(String(row.studentName || '')),
+        className: row.className, registrationData: maskedData,
+        registrationAuthorizations: arabesqueMaskStudentRegistrationValue(decryptArabesqueStudentForm(row.registration_authorizations_encrypted)),
+        hasStudentPhoto: Boolean(row.photo_webp), hasResponsiblePhoto: Boolean(row.responsible_photo_webp_encrypted),
+        hasResponsibleDocumentPhoto: Boolean(row.responsible_document_webp_encrypted)
+      } });
       return;
     }
     const hydrated = arabesqueStudentRegistrationShape(row);
@@ -35137,7 +35154,6 @@ function arabesqueAgeFromBirthDate(value) {
 app.get('/api/arabesque/admin/general-management/students/:studentId/photo', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
-  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'A foto está protegida para visualização da Kelly.' }); return; }
   try {
     await ensureArabesqueGeneralManagementSchema();
     const found = await pool.query('SELECT photo_webp FROM arabesque.admin_general_students WHERE id=$1 AND photo_webp IS NOT NULL', [String(req.params.studentId || '')]);
