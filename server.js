@@ -34848,7 +34848,6 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/registratio
 app.post('/api/arabesque/admin/general-management/students/:studentId/public-form-link', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
-  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'A criação de link com dados pre preenchidos está disponível somente para a Kelly.' }); return; }
   try {
     arabesqueStudentFormKey();
     await ensureArabesqueGeneralManagementSchema();
