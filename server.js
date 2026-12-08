@@ -34222,6 +34222,10 @@ function arabesqueAdminIdFromClaims(claims) {
   return claims?.sub === 'kelly' ? ARABESQUE_TOP_KELLY_ADMIN_ID : claims?.sub;
 }
 
+function arabesqueAdminCanDecryptStudentForms(claims) {
+  return Boolean(claims) && arabesqueAdminIdFromClaims(claims) === ARABESQUE_TOP_KELLY_ADMIN_ID;
+}
+
 function requireArabesqueTopAdmin(req, res) {
   if (!JWT_SECRET) {
     res.status(503).json({ error: 'Acesso administrativo indisponível.' });
@@ -34547,6 +34551,18 @@ function arabesqueStudentRegistrationShape(row) {
   };
 }
 
+async function arabesqueHasDuplicateStudentContact(studentName, phone, excludeId = '') {
+  if (!phone) return false;
+  const result = await pool.query(`SELECT id, contact_phone, registration_data_encrypted
+    FROM arabesque.admin_general_students WHERE lower(btrim(student_name))=lower($1) AND id<>$2`,
+  [studentName, excludeId || '']);
+  return result.rows.some(row => {
+    if (String(row.contact_phone || '').replace(/\D/g,'') === phone) return true;
+    const data = row.registration_data_encrypted ? decryptArabesqueStudentForm(row.registration_data_encrypted) : {};
+    return String(data.step1?.responsible1Phone || '').replace(/\D/g,'') === phone;
+  });
+}
+
 const ARABESQUE_STUDENT_FORM_STEP_FIELDS = {
   1: new Set(['responsible1Name','responsible1Relationship','responsible1Cpf','responsible1BirthDate','responsible1Phone','responsible1Email','responsible1Profession']),
   2: new Set(['responsible2Name','responsible2Relationship','responsible2Cpf','responsible2Phone','responsible2Email','responsible2Profession']),
@@ -34630,6 +34646,41 @@ async function ensureArabesqueGeneralManagementSchema() {
       updated_at timestamptz NOT NULL DEFAULT now()
     );
   `);
+  // Older admin-created student photos were stored as raw WebP. Convert them
+  // in place so every uploaded student image is encrypted at rest.
+  const legacyPhotos = await pool.query(`SELECT id, photo_webp FROM arabesque.admin_general_students
+    WHERE photo_webp IS NOT NULL AND substring(photo_webp from 1 for 4) = decode('52494646','hex')`);
+  for (const row of legacyPhotos.rows) {
+    await pool.query('UPDATE arabesque.admin_general_students SET photo_webp=$2 WHERE id=$1 AND photo_webp=$3',
+      [row.id, encryptArabesqueStudentForm(Buffer.from(row.photo_webp)), row.photo_webp]);
+  }
+  const legacyStudentFields = await pool.query(`SELECT id, student_name, student_age, birth_date, cpf, rg, address, city,
+      school, school_shift, modality, responsible_name, contact_phone, registration_data_encrypted
+    FROM arabesque.admin_general_students
+    WHERE registration_data_encrypted IS NULL OR birth_date IS NOT NULL OR cpf IS NOT NULL OR rg IS NOT NULL OR address IS NOT NULL OR city IS NOT NULL
+      OR school IS NOT NULL OR school_shift IS NOT NULL OR responsible_name IS NOT NULL OR contact_phone IS NOT NULL`);
+  for (const row of legacyStudentFields.rows) {
+    const data = row.registration_data_encrypted ? decryptArabesqueStudentForm(row.registration_data_encrypted) : {};
+    data.step1 = { ...(data.step1 || {}),
+      ...(!data.step1?.responsible1Name && row.responsible_name ? { responsible1Name: row.responsible_name } : {}),
+      ...(!data.step1?.responsible1Phone && row.contact_phone ? { responsible1Phone: row.contact_phone } : {}) };
+    data.step4 = { ...(data.step4 || {}),
+      ...(!data.step4?.studentName && row.student_name ? { studentName: row.student_name } : {}),
+      ...(!data.step4?.age && row.student_age ? { age: String(row.student_age) } : {}),
+      ...(!data.step4?.birthDate && row.birth_date ? { birthDate: String(row.birth_date).slice(0,10) } : {}),
+      ...(!data.step4?.cpf && row.cpf ? { cpf: row.cpf } : {}),
+      ...(!data.step4?.rg && row.rg ? { rg: row.rg } : {}),
+      ...(!data.step4?.address && row.address ? { address: row.address } : {}),
+      ...(!data.step4?.city && row.city ? { city: row.city } : {}),
+      ...(!data.step4?.school && row.school ? { school: row.school } : {}),
+      ...(!data.step4?.schoolShift && row.school_shift ? { schoolShift: row.school_shift } : {}),
+      ...(!data.step4?.modality && row.modality ? { modality: row.modality } : {}) };
+    if (row.cpf && !data.step7?.cpf) data.step7 = { ...(data.step7 || {}), cpf: row.cpf };
+    if (row.rg && !data.step7?.rg) data.step7 = { ...(data.step7 || {}), rg: row.rg };
+    await pool.query(`UPDATE arabesque.admin_general_students SET registration_data_encrypted=$2,
+      student_age=NULL, birth_date=NULL, cpf=NULL, rg=NULL, address=NULL, city=NULL, school=NULL, school_shift=NULL,
+      responsible_name=NULL, contact_phone=NULL WHERE id=$1`, [row.id, encryptArabesqueStudentForm(data)]);
+  }
   await pool.query(`
     DELETE FROM arabesque.admin_general_students s
     USING arabesque.top_2027_leads l
@@ -34640,16 +34691,13 @@ async function ensureArabesqueGeneralManagementSchema() {
   await pool.query(`
     INSERT INTO arabesque.admin_general_students
       (id, source_lead_id, student_name, student_age, modality, responsible_name, contact_phone, source_page_path, created_at, updated_at)
-    SELECT 'lead:' || l.id, l.id, l.student_name, l.student_age, l.modality, l.responsible_name, l.contact_phone,
+    SELECT 'lead:' || l.id, l.id, l.student_name, NULL, l.modality, NULL, NULL,
       COALESCE(l.source_page_path, '/'), l.created_at, l.updated_at
     FROM arabesque.top_2027_leads l
     WHERE lower(btrim(l.responsible_name)) <> 'teste' OR l.created_at > now() - interval '10 minutes'
     ON CONFLICT (source_lead_id) DO UPDATE SET
       student_name = EXCLUDED.student_name,
-      student_age = EXCLUDED.student_age,
       modality = EXCLUDED.modality,
-      responsible_name = EXCLUDED.responsible_name,
-      contact_phone = EXCLUDED.contact_phone,
       source_page_path = EXCLUDED.source_page_path,
       updated_at = EXCLUDED.updated_at
   `);
@@ -34658,6 +34706,7 @@ async function ensureArabesqueGeneralManagementSchema() {
 app.get('/api/arabesque/admin/general-management', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
+  const canDecrypt = arabesqueAdminCanDecryptStudentForms(claims);
   try {
     await ensureArabesqueGeneralManagementSchema();
     const [students, classes] = await Promise.all([
@@ -34683,9 +34732,21 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
         GROUP BY c.id ORDER BY lower(c.name) ASC`)
     ]);
     const hydratedStudents = students.rows.map((row) => {
-      const registration = arabesqueStudentRegistrationShape(row);
+      const registration = canDecrypt ? arabesqueStudentRegistrationShape(row) : {
+        registrationData: null, registrationAuthorizations: null,
+        hasResponsibleDocumentPhoto: false, hasDocumentPhoto: false, hasResponsiblePhoto: false,
+        birthDate: null, cpf: null, rg: null, address: null, city: null, school: null,
+        schoolShift: null, responsibleName: null, phone: null
+      };
       const { registration_data_encrypted, registration_authorizations_encrypted,
         responsible_document_webp_encrypted, responsible_photo_webp_encrypted, ...publicRow } = row;
+      if (!canDecrypt) {
+        for (const key of ['birthDate','cpf','rg','address','city','school','schoolShift','responsibleName','phone']) delete publicRow[key];
+        publicRow.hasPhoto = false;
+        publicRow.canDecryptRegistration = false;
+      } else {
+        publicRow.canDecryptRegistration = true;
+      }
       return { ...publicRow, ...registration };
     });
     res.setHeader('Cache-Control', 'no-store');
@@ -34699,6 +34760,7 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
 app.get('/api/arabesque/admin/general-management/students/:studentId/registration-documents/:documentId', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
+  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'Esta ficha está protegida para visualização da Kelly.' }); return; }
   try {
     await ensureArabesqueGeneralManagementSchema();
     const studentId = String(req.params.studentId || '').slice(0, 120);
@@ -34723,9 +34785,70 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/registratio
   }
 });
 
+app.get('/api/arabesque/admin/general-management/students/:studentId/registration-details', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const studentId = String(req.params.studentId || '').slice(0, 120);
+    const found = await pool.query(`SELECT s.id, s.student_name AS "studentName", s.student_age AS age,
+      s.birth_date AS "birthDate", s.cpf, s.rg, s.address, s.city, s.school,
+      s.school_shift AS "schoolShift", s.modality, s.responsible_name AS "responsibleName",
+      s.contact_phone AS phone, s.class_id AS "classId", c.name AS "className",
+      s.registration_data_encrypted, s.registration_authorizations_encrypted,
+      s.responsible_document_webp_encrypted, s.responsible_photo_webp_encrypted,
+      s.photo_webp, s.created_at AS "createdAt"
+      FROM arabesque.admin_general_students s LEFT JOIN arabesque.admin_general_classes c ON c.id=s.class_id
+      WHERE s.id=$1 LIMIT 1`, [studentId]);
+    if (!found.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
+    const row = found.rows[0];
+    if (!arabesqueAdminCanDecryptStudentForms(claims)) {
+      res.setHeader('Cache-Control', 'no-store, private, max-age=0');
+      res.json({ success: true, protected: true, student: { id: row.id, studentName: row.studentName, className: row.className } });
+      return;
+    }
+    const hydrated = arabesqueStudentRegistrationShape(row);
+    res.setHeader('Cache-Control', 'no-store, private, max-age=0');
+    res.json({ success: true, protected: false, student: {
+      id: row.id, studentName: row.studentName, className: row.className, ...hydrated,
+      hasStudentPhoto: Boolean(row.photo_webp)
+    } });
+  } catch (error) {
+    console.error('Arabesque student registration details failed:', error?.message || error);
+    res.status(error?.statusCode || 503).json({ success: false, error: 'Não foi possível abrir a ficha agora.' });
+  }
+});
+
+app.get('/api/arabesque/admin/general-management/students/:studentId/registration-assets/:assetType', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'Este arquivo está protegido para visualização da Kelly.' }); return; }
+  const assetColumns = {
+    'student-photo': 'photo_webp',
+    'responsible-photo': 'responsible_photo_webp_encrypted',
+    'document-photo': 'responsible_document_webp_encrypted'
+  };
+  const column = assetColumns[String(req.params.assetType || '')];
+  if (!column) { res.status(404).json({ success: false, error: 'Arquivo não encontrado.' }); return; }
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const found = await pool.query(`SELECT ${column} AS encrypted_asset FROM arabesque.admin_general_students WHERE id=$1 LIMIT 1`, [String(req.params.studentId || '').slice(0,120)]);
+    if (!found.rowCount || !found.rows[0].encrypted_asset) { res.status(404).json({ success: false, error: 'Imagem não encontrada.' }); return; }
+    const image = decryptArabesqueStudentForm(found.rows[0].encrypted_asset, true);
+    res.setHeader('Content-Type', 'image/webp');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(image);
+  } catch (error) {
+    console.error('Arabesque student registration asset failed:', error?.message || error);
+    res.status(error?.statusCode || 503).json({ success: false, error: 'Não foi possível abrir a imagem agora.' });
+  }
+});
+
 app.post('/api/arabesque/admin/general-management/students/:studentId/public-form-link', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
+  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'A criação de link com dados pre preenchidos está disponível somente para a Kelly.' }); return; }
   try {
     arabesqueStudentFormKey();
     await ensureArabesqueGeneralManagementSchema();
@@ -34866,12 +34989,9 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
       : data;
     const encryptedData = encryptArabesqueStudentForm(registrationData);
     await client.query(`UPDATE arabesque.admin_general_students SET registration_data_encrypted=$2,
-      responsible_name=COALESCE(NULLIF($3,''),responsible_name), contact_phone=COALESCE(NULLIF($4,''),contact_phone),
-      student_name=CASE WHEN $5<>'' THEN $5 ELSE student_name END,
-      modality=CASE WHEN $6<>'' THEN $6 ELSE modality END, updated_at=now()
+      student_name=CASE WHEN $3<>'' THEN $3 ELSE student_name END,
+      modality=CASE WHEN $4<>'' THEN $4 ELSE modality END, updated_at=now()
       WHERE id=$1`, [row.student_id, encryptedData,
-      step === 1 ? String(data.responsible1Name || '').trim().slice(0,120) : '',
-      step === 1 ? String(data.responsible1Phone || '').replace(/\D/g,'').slice(0,11) : '',
       step === 4 ? String(data.studentName || '').trim().slice(0,120) : '',
       step === 4 && ['Ballet','Jazz','Ballet e Jazz'].includes(data.modality) ? data.modality : '']);
     if (documentPhoto) await client.query('UPDATE arabesque.admin_general_students SET responsible_document_webp_encrypted=$2 WHERE id=$1', [row.student_id, encryptArabesqueStudentForm(documentPhoto)]);
@@ -34968,15 +35088,21 @@ app.post('/api/arabesque/admin/general-management/students', async (req, res) =>
       if (classResult.rows[0].enrolled >= classResult.rows[0].capacity) { res.status(409).json({ success: false, error: 'Essa turma já está sem vagas.' }); return; }
     }
     if (phone) {
-      const duplicate = await pool.query(`SELECT id FROM arabesque.admin_general_students WHERE lower(btrim(student_name))=lower($1) AND contact_phone=$2 LIMIT 1`, [studentName, phone]);
-      if (duplicate.rowCount) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
+      if (await arabesqueHasDuplicateStudentContact(studentName, phone)) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
     }
+    const registrationData = {
+      step1: { ...(responsibleName ? { responsible1Name: responsibleName } : {}), ...(phone ? { responsible1Phone: phone } : {}) },
+      step4: { studentName, ...(age !== null ? { age: String(age) } : {}), ...(birthDate ? { birthDate } : {}),
+        ...(cpf ? { cpf } : {}), ...(rg ? { rg } : {}), ...(address ? { address } : {}), ...(city ? { city } : {}),
+        ...(school ? { school } : {}), ...(schoolShift ? { schoolShift } : {}), ...(modality ? { modality } : {}) }
+    };
     const result = await pool.query(`INSERT INTO arabesque.admin_general_students
-      (id, student_name, student_age, birth_date, cpf, rg, address, city, school, school_shift, photo_webp, modality, responsible_name, contact_phone, class_id, created_by)
-      VALUES ($1,$2,$3,$4::date,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
-      RETURNING id, student_name AS "studentName", student_age AS age, birth_date AS "birthDate", modality,
-        responsible_name AS "responsibleName", contact_phone AS phone, class_id AS "classId", created_at AS "createdAt"`,
-    [crypto.randomUUID(), studentName, age, birthDate || null, cpf || null, rg || null, address || null, city || null, school || null, schoolShift || null, photoWebp, modality, responsibleName, phone, classId || null, arabesqueAdminIdFromClaims(claims)]);
+      (id, student_name, student_age, birth_date, cpf, rg, address, city, school, school_shift, photo_webp, registration_data_encrypted, modality, responsible_name, contact_phone, class_id, created_by)
+      VALUES ($1,$2,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,$3,$4,$5,NULL,NULL,$6,$7)
+      RETURNING id, student_name AS "studentName", modality,
+        class_id AS "classId", created_at AS "createdAt"`,
+    [crypto.randomUUID(), studentName, photoWebp ? encryptArabesqueStudentForm(photoWebp) : null,
+      encryptArabesqueStudentForm(registrationData), modality, classId || null, arabesqueAdminIdFromClaims(claims)]);
     res.status(201).json({ success: true, student: result.rows[0] });
   } catch (error) {
     console.error('Arabesque general student create failed:', error?.message || error);
@@ -35010,14 +35136,16 @@ function arabesqueAgeFromBirthDate(value) {
 }
 
 app.get('/api/arabesque/admin/general-management/students/:studentId/photo', async (req, res) => {
-  if (!requireArabesqueTopAdmin(req, res)) return;
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'A foto está protegida para visualização da Kelly.' }); return; }
   try {
     await ensureArabesqueGeneralManagementSchema();
     const found = await pool.query('SELECT photo_webp FROM arabesque.admin_general_students WHERE id=$1 AND photo_webp IS NOT NULL', [String(req.params.studentId || '')]);
     if (!found.rowCount) { res.status(404).json({ success: false, error: 'Foto não encontrada.' }); return; }
     res.setHeader('Content-Type', 'image/webp');
     res.setHeader('Cache-Control', 'private, no-store');
-    res.send(found.rows[0].photo_webp);
+    res.send(decryptArabesqueStudentForm(found.rows[0].photo_webp, true));
   } catch (error) {
     console.error('Arabesque student photo read failed:', error?.message || error);
     res.status(503).json({ success: false, error: 'Não foi possível carregar a foto.' });
@@ -35059,16 +35187,23 @@ app.put('/api/arabesque/admin/general-management/students/:studentId', async (re
       if (!classResult.rowCount) { res.status(400).json({ success: false, error: 'Selecione uma turma válida.' }); return; }
       if (classResult.rows[0].enrolled >= classResult.rows[0].capacity) { res.status(409).json({ success: false, error: 'Essa turma já está sem vagas.' }); return; }
     }
+    if (await arabesqueHasDuplicateStudentContact(studentName, phone, studentId)) { res.status(409).json({ success: false, error: 'Essa aluna e esse telefone já aparecem no cadastro.' }); return; }
+    const currentStudent = await pool.query('SELECT registration_data_encrypted FROM arabesque.admin_general_students WHERE id=$1 LIMIT 1', [studentId]);
+    if (!currentStudent.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
+    const registrationData = currentStudent.rows[0].registration_data_encrypted ? decryptArabesqueStudentForm(currentStudent.rows[0].registration_data_encrypted) : {};
+    registrationData.step1 = { ...(registrationData.step1 || {}), responsible1Name: responsibleName, responsible1Phone: phone };
+    registrationData.step4 = { ...(registrationData.step4 || {}), studentName, age: String(age), ...(birthDate ? { birthDate } : {}),
+      ...(cpf ? { cpf } : {}), ...(rg ? { rg } : {}), ...(address ? { address } : {}), ...(city ? { city } : {}),
+      ...(school ? { school } : {}), ...(schoolShift ? { schoolShift } : {}), modality };
     const result = await pool.query(`UPDATE arabesque.admin_general_students SET
-      student_name=$2, student_age=$3, birth_date=$4::date, cpf=$5, rg=$6, address=$7, city=$8,
-      school=$9, school_shift=$10, photo_webp=COALESCE($11, photo_webp), modality=$12,
-      responsible_name=$13, contact_phone=$14, class_id=$15, updated_at=now()
+      student_name=$2, student_age=NULL, birth_date=NULL, cpf=NULL, rg=NULL, address=NULL, city=NULL,
+      school=NULL, school_shift=NULL, photo_webp=COALESCE($4, photo_webp), registration_data_encrypted=$5,
+      modality=$6, responsible_name=NULL, contact_phone=NULL, class_id=$7, updated_at=now()
       WHERE id=$1
-      RETURNING id, source_lead_id AS "sourceLeadId", student_name AS "studentName", student_age AS age,
-        birth_date AS "birthDate", cpf, rg, address, city, school, school_shift AS "schoolShift",
-        (photo_webp IS NOT NULL) AS "hasPhoto", modality, responsible_name AS "responsibleName",
-        contact_phone AS phone, class_id AS "classId", updated_at AS "updatedAt"`,
-    [studentId, studentName, age, birthDate || null, cpf || null, rg || null, address || null, city || null, school || null, schoolShift || null, photoWebp, modality, responsibleName, phone, classId || null]);
+      RETURNING id, source_lead_id AS "sourceLeadId", student_name AS "studentName",
+        (photo_webp IS NOT NULL) AS "hasPhoto", modality, class_id AS "classId", updated_at AS "updatedAt"`,
+    [studentId, studentName, age, photoWebp ? encryptArabesqueStudentForm(photoWebp) : null,
+      encryptArabesqueStudentForm(registrationData), modality, classId || null]);
     if (!result.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
     res.json({ success: true, student: result.rows[0] });
   } catch (error) {
