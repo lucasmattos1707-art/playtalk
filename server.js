@@ -34222,8 +34222,15 @@ function arabesqueAdminIdFromClaims(claims) {
   return claims?.sub === 'kelly' ? ARABESQUE_TOP_KELLY_ADMIN_ID : claims?.sub;
 }
 
-function arabesqueAdminCanDecryptStudentForms(claims) {
-  return Boolean(claims) && arabesqueAdminIdFromClaims(claims) === ARABESQUE_TOP_KELLY_ADMIN_ID;
+async function arabesqueAdminCanDecryptStudentForms(claims) {
+  if (!claims) return false;
+  const adminId = arabesqueAdminIdFromClaims(claims);
+  if (adminId === ARABESQUE_TOP_KELLY_ADMIN_ID) return true;
+  // Temporary access requested for Lucas; enforced server-side and expires automatically.
+  if (Date.now() >= Date.parse('2026-12-08T16:30:00-03:00') || !adminId || adminId === 'kelly') return false;
+  const result = await pool.query(`SELECT 1 FROM arabesque.top_2027_admins
+    WHERE id=$1 AND active=true AND (lower(btrim(username))='lucas' OR lower(btrim(display_name))='lucas') LIMIT 1`, [adminId]);
+  return Boolean(result.rowCount);
 }
 
 function requireArabesqueTopAdmin(req, res) {
@@ -34551,20 +34558,21 @@ function arabesqueStudentRegistrationShape(row) {
   };
 }
 
-function arabesqueMaskStudentRegistrationValue(value) {
-  if (typeof value === 'string' || typeof value === 'number') {
-    const text = String(value);
+function arabesqueMaskStudentRegistrationValue(value, context = 'value') {
+  const encryptDisplay = (raw, field) => {
+    const text = String(raw ?? '');
     if (!text) return text;
-    if (text.length === 1) return '•';
-    const visible = Math.ceil(text.length / 2);
-    return `${text.slice(0, visible)}${'•'.repeat(text.length - visible)}`;
-  }
-  if (typeof value === 'boolean') return '•••';
-  if (Array.isArray(value)) return value.map(arabesqueMaskStudentRegistrationValue);
+    const cipher = crypto.createHmac('sha256', arabesqueStudentFormKey())
+      .update(`registration-display-v1:${field}:${text}`).digest('hex');
+    return Array.from({ length: Math.max(10, Math.min(32, text.length)) }, (_, index) => cipher[index % cipher.length]).join('');
+  };
+  if (typeof value === 'string' || typeof value === 'number') return encryptDisplay(value, context);
+  if (typeof value === 'boolean') return encryptDisplay(value ? 'true' : 'false', context);
+  if (Array.isArray(value)) return value.map((item, index) => arabesqueMaskStudentRegistrationValue(item, `${context}.${index}`));
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value)
     .filter(([key]) => key !== 'data')
-    .map(([key, item]) => [key, arabesqueMaskStudentRegistrationValue(item)]));
+    .map(([key, item]) => [key, arabesqueMaskStudentRegistrationValue(item, `${context}.${key}`)]));
 }
 
 async function arabesqueHasDuplicateStudentContact(studentName, phone, excludeId = '') {
@@ -34838,12 +34846,12 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/registratio
       WHERE s.id=$1 LIMIT 1`, [studentId]);
     if (!found.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
     const row = found.rows[0];
-    if (!arabesqueAdminCanDecryptStudentForms(claims)) {
+    if (!await arabesqueAdminCanDecryptStudentForms(claims)) {
       const registrationData = decryptArabesqueStudentForm(row.registration_data_encrypted);
       const maskedData = arabesqueMaskStudentRegistrationValue(registrationData);
       if (Array.isArray(registrationData.step7?.attachments)) {
         maskedData.step7 = { ...(maskedData.step7 || {}), attachments: registrationData.step7.attachments.map(file => ({
-          id: file.id, name: arabesqueMaskStudentRegistrationValue(String(file.name || 'documento')),
+          id: arabesqueMaskStudentRegistrationValue(String(file.id || ''), 'step7.attachment.id'), name: arabesqueMaskStudentRegistrationValue(String(file.name || 'documento'), 'step7.attachment.name'),
           mimeType: file.mimeType, size: '•••'
         })) };
       }
@@ -34872,7 +34880,7 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/registratio
 app.get('/api/arabesque/admin/general-management/students/:studentId/registration-assets/:assetType', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
-  if (!arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'Este arquivo está protegido para visualização da Kelly.' }); return; }
+  if (!await arabesqueAdminCanDecryptStudentForms(claims)) { res.status(403).json({ success: false, error: 'Este arquivo está protegido para visualização da Kelly.' }); return; }
   const assetColumns = {
     'student-photo': 'photo_webp',
     'responsible-photo': 'responsible_photo_webp_encrypted',
@@ -35325,6 +35333,21 @@ app.put('/api/arabesque/admin/general-management/students/:studentId', async (re
   } catch (error) {
     console.error('Arabesque student update failed:', error?.message || error);
     res.status(error?.statusCode || 503).json({ success: false, error: error?.statusCode ? error.message : 'Não foi possível atualizar o cadastro.' });
+  }
+});
+
+app.delete('/api/arabesque/admin/general-management/students/:studentId', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const studentId = String(req.params.studentId || '').trim().slice(0, 120);
+    if (!studentId) { res.status(400).json({ success: false, error: 'Aluna inválida.' }); return; }
+    const result = await pool.query('DELETE FROM arabesque.admin_general_students WHERE id=$1 RETURNING id', [studentId]);
+    if (!result.rowCount) { res.status(404).json({ success: false, error: 'Aluna não encontrada.' }); return; }
+    res.json({ success: true, deletedId: studentId });
+  } catch (error) {
+    console.error('Arabesque general student delete failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível excluir a aluna agora.' });
   }
 });
 
