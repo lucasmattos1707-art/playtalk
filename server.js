@@ -34227,7 +34227,7 @@ async function arabesqueAdminCanDecryptStudentForms(claims) {
   const adminId = arabesqueAdminIdFromClaims(claims);
   if (adminId === ARABESQUE_TOP_KELLY_ADMIN_ID) return true;
   // Temporary access requested for Lucas; enforced server-side and expires automatically.
-  if (Date.now() >= Date.parse('2026-12-08T16:30:00-03:00') || !adminId || adminId === 'kelly') return false;
+  if (Date.now() >= Date.parse('2026-12-08T16:40:00-03:00') || !adminId || adminId === 'kelly') return false;
   const result = await pool.query(`SELECT 1 FROM arabesque.top_2027_admins
     WHERE id=$1 AND active=true AND (lower(btrim(username))='lucas' OR lower(btrim(display_name))='lucas') LIMIT 1`, [adminId]);
   return Boolean(result.rowCount);
