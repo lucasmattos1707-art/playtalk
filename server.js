@@ -34920,6 +34920,52 @@ app.get('/api/arabesque/public/student-registration/:token', async (req, res) =>
   }
 });
 
+app.post('/api/arabesque/public/student-registration/:token/verify-photo', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store, private, max-age=0');
+  const token = String(req.params.token || ''), type = String(req.body?.type || '');
+  if (!/^\d{32}$/.test(token) || !['document','responsible'].includes(type)) {
+    res.status(400).json({ approved: false, error: 'A verificação desta foto não é válida.' }); return;
+  }
+  try {
+    const image = parseArabesqueStudentWebp(req.body?.photoWebp);
+    if (!image) { res.status(400).json({ approved: false, error: 'Envie uma foto para verificar.' }); return; }
+    const link = await pool.query(`SELECT 1 FROM arabesque.admin_general_student_form_links
+      WHERE token_hash=$1 LIMIT 1`, [arabesqueStudentFormTokenHash(token)]);
+    if (!link.rowCount) { res.status(404).json({ approved: false, error: 'Este link não existe ou foi atualizado pelo Studio.' }); return; }
+    if (!OPENAI_API_KEY || OPENAI_API_KEY.includes('fake')) {
+      res.status(503).json({ approved: false, error: 'A verificação de fotos não está disponível agora. Tente novamente em instantes.' }); return;
+    }
+    const imagePurpose = type === 'document'
+      ? 'Verifique se é uma foto legível da frente de um documento oficial de identidade brasileiro, como RG ou CNH. Não leia, transcreva nem retorne nenhum dado pessoal do documento.'
+      : 'Verifique se é uma fotografia frontal de uma pessoa, com o rosto visível e suficientemente nítido. Não identifique a pessoa nem infira características pessoais.';
+    const result = await requestOpenAiJsonPayload('', {
+      model: OPENAI_CHAT_FAST_MODEL,
+      store: false,
+      timeoutMs: 45000,
+      maxOutputTokens: 120,
+      input: [{ role: 'user', content: [
+        { type: 'input_text', text: `Você valida imagens para um formulário de matrícula. ${imagePurpose} Aprove somente se a imagem corresponder claramente ao tipo solicitado e estiver utilizável. Reprove objetos, capturas sem relação, imagem vazia ou ilegível. Responda somente com o formato estruturado solicitado; não descreva nem revele dados visíveis.` },
+        { type: 'input_image', image_url: `data:image/webp;base64,${image.toString('base64')}` }
+      ]}],
+      textFormat: { type: 'json_schema', name: 'arabesque_photo_check', strict: true, schema: {
+        type: 'object', additionalProperties: false,
+        properties: { approved: { type: 'boolean' } }, required: ['approved']
+      } }
+    });
+    const approved = result.parsed?.approved === true;
+    res.json({ approved, feedback: approved
+      ? 'A imagem está pronta para continuar.'
+      : type === 'document' ? 'Não reconheci um documento de identidade legível. Tente fotografar a frente do RG ou da habilitação.'
+        : 'Não consegui confirmar uma foto frontal com o rosto visível. Tente novamente com boa iluminação.' });
+  } catch (error) {
+    if (error?.statusCode === 400 || error?.statusCode === 413) {
+      res.status(error.statusCode).json({ approved: false, error: error.message }); return;
+    }
+    console.error('Arabesque student photo verification failed:', error?.message || error);
+    res.status(503).json({ approved: false, error: 'A verificação de fotos não está disponível agora. Tente novamente em instantes.' });
+  }
+});
+
 app.put('/api/arabesque/public/student-registration/:token/step/:step', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store, private, max-age=0');
   const token = String(req.params.token || ''), step = Number(req.params.step);
@@ -34957,9 +35003,9 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
       res.status(400).json({ success: false, error: 'A lista de documentos não é válida.' }); return;
     }
     const photos = req.body?.photos && typeof req.body.photos === 'object' ? req.body.photos : {};
-    const documentPhoto = step === 2 ? parseArabesqueStudentWebp(photos.document) : null;
+    const documentPhoto = step === 1 ? parseArabesqueStudentWebp(photos.document) : null;
     const responsiblePhoto = step === 3 ? parseArabesqueStudentWebp(photos.responsible) : null;
-    if ((photos.document && step !== 2) || (photos.responsible && step !== 3)) {
+    if ((photos.document && step !== 1) || (photos.responsible && step !== 3)) {
       res.status(400).json({ success: false, error: 'A foto precisa ser enviada na etapa indicada.' }); return;
     }
     await client.query('BEGIN');
@@ -34980,7 +35026,7 @@ app.put('/api/arabesque/public/student-registration/:token/step/:step', async (r
     if (step === 4 && data.modality && !['Ballet','Jazz','Ballet e Jazz'].includes(data.modality)) {
       await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Selecione uma modalidade válida.' }); return;
     }
-    if (step === 2 && !documentPhoto && !row.responsible_document_webp_encrypted) {
+    if (step === 1 && !documentPhoto && !row.responsible_document_webp_encrypted) {
       await client.query('ROLLBACK'); res.status(400).json({ success: false, error: 'Faça a foto frontal do documento do responsável 1 para continuar.' }); return;
     }
     if (step === 3 && !responsiblePhoto && !row.responsible_photo_webp_encrypted) {
