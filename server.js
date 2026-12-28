@@ -34760,6 +34760,8 @@ async function ensureArabesqueGeneralManagementSchema() {
   `);
 }
 
+require('./arabesque-shop')({ app, express, pool, requireAdmin: requireArabesqueTopAdmin, putR2Object, fetchR2ObjectBuffer, sharp });
+
 app.get('/api/arabesque/admin/general-management', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
