@@ -35258,6 +35258,20 @@ app.get('/api/arabesque/admin/general-management/students/:studentId/photo', asy
   }
 });
 
+app.put('/api/arabesque/admin/general-management/students/:studentId/photo', express.raw({ type: 'image/webp', limit: '2mb' }), async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const studentId=String(req.params.studentId||'').slice(0,120), image=Buffer.isBuffer(req.body)?req.body:null;
+    if(!studentId||!image||image.length<16||image.toString('ascii',0,4)!=='RIFF'||image.toString('ascii',8,12)!=='WEBP'){res.status(400).json({success:false,error:'Envie um retrato WebP válido.'});return;}
+    const metadata=await sharp(image,{limitInputPixels:1000000}).metadata();
+    if(metadata.format!=='webp'||metadata.width!==400||metadata.height!==400){res.status(400).json({success:false,error:'O retrato precisa estar em WebP 400 × 400.'});return;}
+    const updated=await pool.query('UPDATE arabesque.admin_general_students SET photo_webp=$2,updated_at=now() WHERE id=$1 RETURNING id',( [studentId,encryptArabesqueStudentForm(image)] ));
+    if(!updated.rowCount){res.status(404).json({success:false,error:'Aluna não encontrada.'});return;}
+    res.set('Cache-Control','no-store').json({success:true,studentId});
+  } catch(error) { console.error('Arabesque default portrait save failed:',error?.message||error);res.status(error?.statusCode||503).json({success:false,error:'Não foi possível salvar o retrato.'}); }
+});
+
 app.put('/api/arabesque/admin/general-management/students/:studentId', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
