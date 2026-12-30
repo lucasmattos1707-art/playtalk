@@ -34222,6 +34222,16 @@ function arabesqueAdminIdFromClaims(claims) {
   return claims?.sub === 'kelly' ? ARABESQUE_TOP_KELLY_ADMIN_ID : claims?.sub;
 }
 
+async function arabesqueCanReviewLessonPlans(claims) {
+  if (!claims) return false;
+  const adminId = arabesqueAdminIdFromClaims(claims);
+  if (!adminId) return false;
+  if (adminId === ARABESQUE_TOP_KELLY_ADMIN_ID) return true;
+  const result = await pool.query(`SELECT 1 FROM arabesque.top_2027_admins
+    WHERE id=$1 AND active=true AND (lower(btrim(username)) IN ('kelly','lucas') OR lower(btrim(display_name)) IN ('kelly','lucas','admin kelly','admin lucas')) LIMIT 1`, [adminId]);
+  return Boolean(result.rowCount);
+}
+
 async function arabesqueAdminCanDecryptStudentForms(claims) {
   if (!claims) return false;
   const adminId = arabesqueAdminIdFromClaims(claims);
@@ -34804,6 +34814,42 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
   }
 });
 
+async function ensureArabesqueLessonPlansSchema() {
+  await ensureArabesqueGeneralManagementSchema();
+  await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plans (
+    class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
+    lesson_date date NOT NULL, status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','submitted','approved')),
+    version integer NOT NULL DEFAULT 1, admin_id text NOT NULL, payload jsonb NOT NULL,
+    created_by_admin_id text, reviewed_by_admin_id text,
+    updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (class_id, lesson_date)
+  )`);
+  await pool.query(`ALTER TABLE arabesque.admin_lesson_plans
+    ADD COLUMN IF NOT EXISTS created_by_admin_id text,
+    ADD COLUMN IF NOT EXISTS reviewed_by_admin_id text`);
+  await pool.query(`UPDATE arabesque.admin_lesson_plans SET created_by_admin_id=admin_id WHERE created_by_admin_id IS NULL`);
+}
+
+app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Apenas Kelly e Lucas podem revisar planos de aula.' });
+    await ensureArabesqueLessonPlansSchema();
+    const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.payload,
+        p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Admin') AS teacher,
+        COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group"
+      FROM arabesque.admin_lesson_plans p
+      LEFT JOIN arabesque.top_2027_admins a ON a.id=COALESCE(p.created_by_admin_id,p.admin_id)
+      LEFT JOIN arabesque.admin_general_classes c ON c.id=p.class_id
+      WHERE p.status='submitted' ORDER BY p.updated_at DESC LIMIT 500`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, plans: result.rows.map(row => ({ ...row, id: `${row.classId}|${row.date}`, status: 'submitted' })) });
+  } catch (error) {
+    console.error('Arabesque lesson plan review queue failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar as revisões pendentes.' });
+  }
+});
+
 app.get('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
@@ -34811,13 +34857,7 @@ app.get('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   const lessonDate = String(req.params.lessonDate || '');
   if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate)) return res.status(400).json({ success: false, error: 'Data da aula inválida.' });
   try {
-    await ensureArabesqueGeneralManagementSchema();
-    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plans (
-      class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
-      lesson_date date NOT NULL, status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','submitted','approved')),
-      version integer NOT NULL DEFAULT 1, admin_id text NOT NULL, payload jsonb NOT NULL,
-      updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (class_id, lesson_date)
-    )`);
+    await ensureArabesqueLessonPlansSchema();
     const result = await pool.query(`SELECT status,version,payload,updated_at AS "updatedAt"
       FROM arabesque.admin_lesson_plans WHERE class_id=$1 AND lesson_date=$2`, [classId, lessonDate]);
     res.setHeader('Cache-Control', 'no-store');
@@ -34839,25 +34879,31 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !['draft','submitted','approved'].includes(status) || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return res.status(400).json({ success: false, error: 'Plano ou data inválidos.' });
   }
+  if (status === 'approved') {
+    try {
+      if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Apenas Kelly e Lucas podem aprovar planos de aula.' });
+    } catch (error) {
+      console.error('Arabesque lesson plan reviewer check failed:', error?.message || error);
+      return res.status(503).json({ success: false, error: 'Não foi possível validar a permissão de revisão.' });
+    }
+  }
   try {
-    await ensureArabesqueGeneralManagementSchema();
-    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plans (
-      class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
-      lesson_date date NOT NULL, status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','submitted','approved')),
-      version integer NOT NULL DEFAULT 1, admin_id text NOT NULL, payload jsonb NOT NULL,
-      updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (class_id, lesson_date)
-    )`);
+    await ensureArabesqueLessonPlansSchema();
     const classResult = await pool.query('SELECT id,days FROM arabesque.admin_general_classes WHERE id=$1', [classId]);
     if (!classResult.rowCount) return res.status(404).json({ success: false, error: 'Turma não encontrada.' });
     const meetingWeekday = ['domingo','segunda','terca','quarta','quinta','sexta','sabado'][new Date(`${lessonDate}T12:00:00Z`).getUTCDay()];
     const scheduledDays = String(classResult.rows[0].days || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     if (!scheduledDays.includes(meetingWeekday)) return res.status(400).json({ success: false, error: 'A turma não tem aula cadastrada para essa data.' });
-    const saved = await pool.query(`INSERT INTO arabesque.admin_lesson_plans(class_id,lesson_date,status,version,admin_id,payload)
-      VALUES ($1,$2,$3,1,$4,$5::jsonb)
+    const reviewerId = status === 'approved' ? arabesqueAdminIdFromClaims(claims) : null;
+    const saved = await pool.query(`INSERT INTO arabesque.admin_lesson_plans(class_id,lesson_date,status,version,admin_id,payload,created_by_admin_id,reviewed_by_admin_id)
+      VALUES ($1,$2,$3,1,$4,$5::jsonb,$4,$6)
       ON CONFLICT (class_id,lesson_date) DO UPDATE SET status=EXCLUDED.status,version=arabesque.admin_lesson_plans.version+1,
-        admin_id=EXCLUDED.admin_id,payload=EXCLUDED.payload,updated_at=now()
+        admin_id=EXCLUDED.admin_id,payload=EXCLUDED.payload,
+        created_by_admin_id=COALESCE(arabesque.admin_lesson_plans.created_by_admin_id,arabesque.admin_lesson_plans.admin_id),
+        reviewed_by_admin_id=CASE WHEN EXCLUDED.status='approved' THEN EXCLUDED.admin_id ELSE arabesque.admin_lesson_plans.reviewed_by_admin_id END,
+        updated_at=now()
       RETURNING status,version,updated_at AS "updatedAt"`,
-      [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload)]);
+      [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload), reviewerId]);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, plan: { status: saved.rows[0].status, version: saved.rows[0].version, updatedAt: saved.rows[0].updatedAt } });
   } catch (error) {
