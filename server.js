@@ -35079,6 +35079,35 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   }
 });
 
+app.delete('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Acesso não autorizado.' });
+  } catch (error) {
+    console.error('Arabesque lesson plan delete permission check failed:', error?.message || error);
+    return res.status(503).json({ success: false, error: 'Não foi possível validar a permissão de exclusão.' });
+  }
+  const classId = String(req.params.classId || '').slice(0, 120);
+  const lessonDate = String(req.params.lessonDate || '');
+  const lessonTime = String(req.query?.time || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(lessonTime)) {
+    return res.status(400).json({ success: false, error: 'Data ou horário da aula inválidos.' });
+  }
+  try {
+    await ensureArabesqueLessonPlansSchema();
+    const result = await pool.query(`DELETE FROM arabesque.admin_lesson_plans
+      WHERE class_id=$1 AND lesson_date=$2 AND lesson_time=$3::time AND status='submitted'
+      RETURNING class_id`, [classId, lessonDate, lessonTime]);
+    if (!result.rowCount) return res.status(404).json({ success: false, error: 'A aula enviada não está mais na fila de revisão.' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, deleted: true });
+  } catch (error) {
+    console.error('Arabesque submitted lesson plan delete failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível excluir a aula enviada.' });
+  }
+});
+
 app.get('/api/arabesque/admin/aulas/music', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
