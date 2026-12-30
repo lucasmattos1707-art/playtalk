@@ -34833,14 +34833,14 @@ app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
   try {
-    if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Apenas Kelly e Lucas podem revisar planos de aula.' });
+    if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Acesso não autorizado.' });
     await ensureArabesqueLessonPlansSchema();
     const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.payload,
         p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Admin') AS teacher,
         COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group"
       FROM arabesque.admin_lesson_plans p
-      LEFT JOIN arabesque.top_2027_admins a ON a.id=COALESCE(p.created_by_admin_id,p.admin_id)
-      LEFT JOIN arabesque.admin_general_classes c ON c.id=p.class_id
+      LEFT JOIN arabesque.top_2027_admins a ON a.id::text=COALESCE(p.created_by_admin_id,p.admin_id)
+      LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
       WHERE p.status='submitted' ORDER BY p.updated_at DESC LIMIT 500`);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, plans: result.rows.map(row => ({ ...row, id: `${row.classId}|${row.date}`, status: 'submitted' })) });
@@ -34881,7 +34881,7 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   }
   if (status === 'approved') {
     try {
-      if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Apenas Kelly e Lucas podem aprovar planos de aula.' });
+      if (!await arabesqueCanReviewLessonPlans(claims)) return res.status(403).json({ success: false, error: 'Acesso não autorizado.' });
     } catch (error) {
       console.error('Arabesque lesson plan reviewer check failed:', error?.message || error);
       return res.status(503).json({ success: false, error: 'Não foi possível validar a permissão de revisão.' });
