@@ -34880,6 +34880,26 @@ app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
   }
 });
 
+app.get('/api/arabesque/admin/aulas/mine', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueLessonPlansSchema();
+    const adminId = arabesqueAdminIdFromClaims(claims);
+    const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.status,p.payload,
+        p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group"
+      FROM arabesque.admin_lesson_plans p
+      LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
+      WHERE COALESCE(p.created_by_admin_id,p.admin_id)=$1 AND p.status IN ('submitted','approved')
+      ORDER BY p.updated_at DESC`, [adminId]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, plans: result.rows.map(row => ({ ...row, id: `${row.classId}|${row.date}` })) });
+  } catch (error) {
+    console.error('Arabesque teacher lesson plans failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar seus planos.' });
+  }
+});
+
 app.get('/api/arabesque/admin/aulas/approved', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
