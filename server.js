@@ -34867,7 +34867,8 @@ app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
     await ensureArabesqueLessonPlansSchema();
     const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.payload,
         p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Admin') AS teacher,
-        COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group"
+        COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group",
+        COALESCE(NULLIF(p.payload->>'lessonTime',''),to_char(c.start_time,'HH24:MI')) AS "lessonTime"
       FROM arabesque.admin_lesson_plans p
       LEFT JOIN arabesque.top_2027_admins a ON a.id::text=COALESCE(p.created_by_admin_id,p.admin_id)
       LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
@@ -34918,6 +34919,41 @@ app.get('/api/arabesque/admin/aulas/approved', async (req, res) => {
   }
 });
 
+app.get('/api/arabesque/admin/aulas/schedule', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  const lessonDate = String(req.query?.date || '');
+  const requestedTime = String(req.query?.time || '');
+  const requestedClassId = String(req.query?.classId || '').slice(0, 120);
+  if (!requestedClassId || !/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(requestedTime)) {
+    return res.status(400).json({ success: false, error: 'Data ou horário da aula inválidos.' });
+  }
+  try {
+    await ensureArabesqueLessonPlansSchema();
+    const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.status,p.payload,
+        p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Professora não informada') AS teacher,
+        COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group",
+        COALESCE(NULLIF(p.payload->>'lessonTime',''),to_char(c.start_time,'HH24:MI')) AS "lessonTime"
+      FROM arabesque.admin_lesson_plans p
+      LEFT JOIN arabesque.top_2027_admins a ON a.id::text=COALESCE(p.created_by_admin_id,p.admin_id)
+      LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
+      WHERE p.lesson_date=$1 AND p.status IN ('draft','submitted','approved')
+      ORDER BY p.payload->>'lessonTime',c.name`, [lessonDate]);
+    const requestedMinutes = Number(requestedTime.slice(0,2))*60+Number(requestedTime.slice(3,5));
+    const conflicts = result.rows.filter(row => {
+      const time = String(row.lessonTime || row.payload?.lessonTime || '');
+      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) return false;
+      const minutes = Number(time.slice(0,2))*60+Number(time.slice(3,5));
+      return String(row.classId) === requestedClassId || Math.abs(minutes-requestedMinutes) < 60;
+    }).map(row => ({ classId: row.classId, date: row.date, status: row.status, teacher: row.teacher,
+      group: row.group, time: row.lessonTime || row.payload?.lessonTime || '', discipline: row.payload?.discipline || '', objective: row.payload?.objective || '' }));
+    res.setHeader('Cache-Control','no-store');
+    res.json({ success:true, conflicts });
+  } catch (error) {
+    console.error('Arabesque lesson schedule check failed:', error?.message || error);
+    res.status(503).json({ success:false, error:'Não foi possível conferir o horário da aula.' });
+  }
+});
+
 app.get('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
@@ -34957,21 +34993,51 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   }
   try {
     await ensureArabesqueLessonPlansSchema();
-    const classResult = await pool.query('SELECT id,days FROM arabesque.admin_general_classes WHERE id=$1', [classId]);
+    const classResult = await pool.query('SELECT id,days,start_time FROM arabesque.admin_general_classes WHERE id=$1', [classId]);
     if (!classResult.rowCount) return res.status(404).json({ success: false, error: 'Turma não encontrada.' });
-    const meetingWeekday = ['domingo','segunda','terca','quarta','quinta','sexta','sabado'][new Date(`${lessonDate}T12:00:00Z`).getUTCDay()];
-    const scheduledDays = String(classResult.rows[0].days || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    if (!scheduledDays.includes(meetingWeekday)) return res.status(400).json({ success: false, error: 'A turma não tem aula cadastrada para essa data.' });
+    const lessonTime = String(payload.lessonTime || String(classResult.rows[0].start_time || '').slice(0,5));
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(lessonTime)) return res.status(400).json({ success:false, error:'Informe o horário da aula.' });
+    if (!payload.lessonTime) payload.lessonTime = lessonTime;
+    const replaceConflicts = String(req.query?.replaceConflicts || '') === '1';
+    const existing = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.status,p.payload,
+        COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Professora não informada') AS teacher,
+        COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group",
+        COALESCE(NULLIF(p.payload->>'lessonTime',''),to_char(c.start_time,'HH24:MI')) AS "lessonTime"
+      FROM arabesque.admin_lesson_plans p
+      LEFT JOIN arabesque.top_2027_admins a ON a.id::text=COALESCE(p.created_by_admin_id,p.admin_id)
+      LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
+      WHERE p.lesson_date=$1 AND p.status IN ('draft','submitted','approved')`, [lessonDate]);
+    const requestedMinutes=Number(lessonTime.slice(0,2))*60+Number(lessonTime.slice(3,5));
+    const sameClassDate=existing.rows.filter(row=>String(row.classId)===classId && String(row.date)===lessonDate);
+    const conflicts=existing.rows.filter(row=>{
+      if(String(row.classId)===classId && String(row.date)===lessonDate)return false;
+      const time=String(row.lessonTime||row.payload?.lessonTime||'');if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(time))return false;
+      const minutes=Number(time.slice(0,2))*60+Number(time.slice(3,5));return Math.abs(minutes-requestedMinutes)<60;
+    });
+    const replaceRows=replaceConflicts?[...sameClassDate,...conflicts]:[];
+    const blockedRows=[...sameClassDate,...conflicts];
+    if(blockedRows.length&&!replaceConflicts)return res.status(409).json({success:false,error:'Aula já existente neste horário.',conflicts:blockedRows.map(row=>({classId:row.classId,date:row.date,teacher:row.teacher,group:row.group,time:row.lessonTime||row.payload?.lessonTime||'',discipline:row.payload?.discipline||'',objective:row.payload?.objective||''}))});
+    if(replaceRows.length){
+      await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plan_replacements (
+        id bigserial PRIMARY KEY,class_id text NOT NULL,lesson_date date NOT NULL,status text NOT NULL,version integer NOT NULL,
+        admin_id text NOT NULL,payload jsonb NOT NULL,created_by_admin_id text,reviewed_by_admin_id text,
+        replaced_by_admin_id text NOT NULL,replaced_at timestamptz NOT NULL DEFAULT now())`);
+      const conflictingKeys=replaceRows.map(row=>[row.classId,row.date]);
+      const client=await pool.connect();
+      try{await client.query('BEGIN');for(const [conflictClassId,conflictDate] of conflictingKeys){await client.query(`INSERT INTO arabesque.admin_lesson_plan_replacements(class_id,lesson_date,status,version,admin_id,payload,created_by_admin_id,reviewed_by_admin_id,replaced_by_admin_id)
+          SELECT class_id,lesson_date,status,version,admin_id,payload,created_by_admin_id,reviewed_by_admin_id,$3 FROM arabesque.admin_lesson_plans WHERE class_id=$1 AND lesson_date=$2`,[conflictClassId,conflictDate,arabesqueAdminIdFromClaims(claims)]);
+        await client.query('DELETE FROM arabesque.admin_lesson_plans WHERE class_id=$1 AND lesson_date=$2',[conflictClassId,conflictDate]);}await client.query('COMMIT')}catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    }
     const reviewerId = status === 'approved' ? arabesqueAdminIdFromClaims(claims) : null;
     const saved = await pool.query(`INSERT INTO arabesque.admin_lesson_plans(class_id,lesson_date,status,version,admin_id,payload,created_by_admin_id,reviewed_by_admin_id)
       VALUES ($1,$2,$3,1,$4,$5::jsonb,$4,$6)
       ON CONFLICT (class_id,lesson_date) DO UPDATE SET status=EXCLUDED.status,version=arabesque.admin_lesson_plans.version+1,
         admin_id=EXCLUDED.admin_id,payload=EXCLUDED.payload,
-        created_by_admin_id=COALESCE(arabesque.admin_lesson_plans.created_by_admin_id,arabesque.admin_lesson_plans.admin_id),
+        created_by_admin_id=CASE WHEN $7 THEN EXCLUDED.created_by_admin_id ELSE COALESCE(arabesque.admin_lesson_plans.created_by_admin_id,arabesque.admin_lesson_plans.admin_id) END,
         reviewed_by_admin_id=CASE WHEN EXCLUDED.status='approved' THEN EXCLUDED.admin_id ELSE arabesque.admin_lesson_plans.reviewed_by_admin_id END,
         updated_at=now()
       RETURNING status,version,updated_at AS "updatedAt"`,
-      [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload), reviewerId]);
+      [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload), reviewerId, replaceConflicts]);
     const suggestionSections = ['objectives','contentProgram','strategies'];
     for (const section of suggestionSections) {
       const entries = Array.isArray(payload[section]) ? payload[section] : [];
