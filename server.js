@@ -34827,7 +34827,33 @@ async function ensureArabesqueLessonPlansSchema() {
     ADD COLUMN IF NOT EXISTS created_by_admin_id text,
     ADD COLUMN IF NOT EXISTS reviewed_by_admin_id text`);
   await pool.query(`UPDATE arabesque.admin_lesson_plans SET created_by_admin_id=admin_id WHERE created_by_admin_id IS NULL`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plan_suggestions (
+    id bigserial PRIMARY KEY, section text NOT NULL CHECK (section IN ('objectives','contentProgram','strategies')),
+    text_value text NOT NULL, normalized_value text NOT NULL, created_by_admin_id text,
+    usage_count integer NOT NULL DEFAULT 1, first_seen_at timestamptz NOT NULL DEFAULT now(),
+    last_seen_at timestamptz NOT NULL DEFAULT now(), UNIQUE(section,normalized_value)
+  )`);
 }
+
+app.get('/api/arabesque/admin/aulas/suggestions', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  const section = String(req.query?.section || '');
+  const queryText = String(req.query?.q || '').trim().slice(0, 180);
+  if (!['objectives','contentProgram','strategies'].includes(section)) return res.status(400).json({ success: false, error: 'Seção inválida.' });
+  if (queryText.length < 1) return res.json({ success: true, suggestions: [] });
+  const normalize = value => String(value || '').toLocaleLowerCase('pt-BR').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
+  const distance = (a,b) => { const row=Array.from({length:b.length+1},(_,i)=>i); for(let i=1;i<=a.length;i++){let previous=row[0];row[0]=i;for(let j=1;j<=b.length;j++){const old=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,previous+(a[i-1]===b[j-1]?0:1));previous=old}}return row[b.length] };
+  try {
+    await ensureArabesqueLessonPlansSchema();
+    const result = await pool.query(`SELECT text_value AS text,usage_count AS "usageCount" FROM arabesque.admin_lesson_plan_suggestions WHERE section=$1 ORDER BY last_seen_at DESC LIMIT 400`, [section]);
+    const needle=normalize(queryText);
+    const suggestions=result.rows.map(row=>{const candidate=normalize(row.text);const prefix=candidate.slice(0,Math.max(needle.length,Math.min(candidate.length,needle.length+18)));const similarity=Math.round((1-distance(needle,prefix.slice(0,needle.length)) / Math.max(1,needle.length))*100);return {...row,similarity,candidate}}).filter(row=>row.candidate[0]===needle[0]&&row.similarity>=35).sort((a,b)=>b.similarity-a.similarity||Number(b.usageCount)-Number(a.usageCount)||a.text.localeCompare(b.text,'pt-BR')).slice(0,8).map(({text,similarity})=>({text,similarity}));
+    res.setHeader('Cache-Control','no-store');res.json({success:true,suggestions});
+  } catch(error) {
+    console.error('Arabesque lesson plan suggestions failed:', error?.message || error);
+    res.status(503).json({success:false,error:'Não foi possível carregar sugestões.'});
+  }
+});
 
 app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
@@ -34904,6 +34930,19 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
         updated_at=now()
       RETURNING status,version,updated_at AS "updatedAt"`,
       [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload), reviewerId]);
+    const suggestionSections = ['objectives','contentProgram','strategies'];
+    for (const section of suggestionSections) {
+      const entries = Array.isArray(payload[section]) ? payload[section] : [];
+      for (const entry of entries) {
+        const textValue = String(entry?.text || '').replace(/\s+/g,' ').trim().slice(0,300);
+        const normalizedValue = textValue.toLocaleLowerCase('pt-BR').normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/\s+/g,' ').trim();
+        if (!normalizedValue) continue;
+        await pool.query(`INSERT INTO arabesque.admin_lesson_plan_suggestions(section,text_value,normalized_value,created_by_admin_id)
+          VALUES($1,$2,$3,$4) ON CONFLICT(section,normalized_value) DO UPDATE SET text_value=EXCLUDED.text_value,
+          usage_count=arabesque.admin_lesson_plan_suggestions.usage_count+1,last_seen_at=now()`,
+          [section,textValue,normalizedValue,arabesqueAdminIdFromClaims(claims)]);
+      }
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, plan: { status: saved.rows[0].status, version: saved.rows[0].version, updatedAt: saved.rows[0].updatedAt } });
   } catch (error) {
