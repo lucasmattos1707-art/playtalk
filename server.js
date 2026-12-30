@@ -34839,13 +34839,18 @@ app.get('/api/arabesque/admin/aulas/suggestions', async (req, res) => {
   if (!requireArabesqueTopAdmin(req, res)) return;
   const section = String(req.query?.section || '');
   const queryText = String(req.query?.q || '').trim().slice(0, 180);
+  const catalogOnly = String(req.query?.catalog || '') === '1';
   if (!['objectives','contentProgram','strategies'].includes(section)) return res.status(400).json({ success: false, error: 'Seção inválida.' });
-  if (queryText.length < 1) return res.json({ success: true, suggestions: [] });
+  if (!catalogOnly && queryText.length < 1) return res.json({ success: true, suggestions: [] });
   const normalize = value => String(value || '').toLocaleLowerCase('pt-BR').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, ' ').trim();
   const distance = (a,b) => { const row=Array.from({length:b.length+1},(_,i)=>i); for(let i=1;i<=a.length;i++){let previous=row[0];row[0]=i;for(let j=1;j<=b.length;j++){const old=row[j];row[j]=Math.min(row[j]+1,row[j-1]+1,previous+(a[i-1]===b[j-1]?0:1));previous=old}}return row[b.length] };
   try {
     await ensureArabesqueLessonPlansSchema();
     const result = await pool.query(`SELECT text_value AS text,usage_count AS "usageCount" FROM arabesque.admin_lesson_plan_suggestions WHERE section=$1 ORDER BY last_seen_at DESC LIMIT 400`, [section]);
+    if (catalogOnly) {
+      res.setHeader('Cache-Control','no-store');
+      return res.json({ success: true, suggestions: result.rows.map(row => ({ text: row.text, usageCount: row.usageCount })) });
+    }
     const needle=normalize(queryText);
     const suggestions=result.rows.map(row=>{const candidate=normalize(row.text);const prefix=candidate.slice(0,Math.max(needle.length,Math.min(candidate.length,needle.length+18)));const similarity=Math.round((1-distance(needle,prefix.slice(0,needle.length)) / Math.max(1,needle.length))*100);return {...row,similarity,candidate}}).filter(row=>row.candidate[0]===needle[0]&&row.similarity>=35).sort((a,b)=>b.similarity-a.similarity||Number(b.usageCount)-Number(a.usageCount)||a.text.localeCompare(b.text,'pt-BR')).slice(0,8).map(({text,similarity})=>({text,similarity}));
     res.setHeader('Cache-Control','no-store');res.json({success:true,suggestions});
@@ -34854,7 +34859,6 @@ app.get('/api/arabesque/admin/aulas/suggestions', async (req, res) => {
     res.status(503).json({success:false,error:'Não foi possível carregar sugestões.'});
   }
 });
-
 app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
@@ -34873,6 +34877,24 @@ app.get('/api/arabesque/admin/aulas/reviews', async (req, res) => {
   } catch (error) {
     console.error('Arabesque lesson plan review queue failed:', error?.message || error);
     res.status(503).json({ success: false, error: 'Não foi possível carregar as revisões pendentes.' });
+  }
+});
+
+app.get('/api/arabesque/admin/aulas/approved', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueLessonPlansSchema();
+    const result = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.payload,
+        p.version,p.updated_at AS "updatedAt",COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group"
+      FROM arabesque.admin_lesson_plans p
+      LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
+      WHERE p.status='approved' ORDER BY p.lesson_date ASC`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, plans: result.rows.map(row => ({ ...row, id: `${row.classId}|${row.date}`, status: 'approved' })) });
+  } catch (error) {
+    console.error('Arabesque approved lesson plan list failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar as aulas aprovadas.' });
   }
 });
 
@@ -34961,7 +34983,7 @@ app.get('/api/arabesque/admin/aulas/music', async (req, res) => {
       byte_size integer NOT NULL, admin_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
     )`);
     const result = await pool.query(`SELECT id,name,byte_size AS "byteSize",created_at AS "createdAt"
-      FROM arabesque.admin_lesson_music ORDER BY lower(name),created_at DESC LIMIT 500`);
+      FROM arabesque.admin_lesson_music ORDER BY lower(name),created_at DESC`);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ success: true, music: result.rows });
   } catch (error) {
@@ -35032,6 +35054,7 @@ app.post('/api/arabesque/admin/aulas/:classId/:lessonDate/attendance', async (re
   const client = await pool.connect();
   try {
     await ensureArabesqueGeneralManagementSchema();
+    await ensureArabesqueLessonPlansSchema();
     await client.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_attendance_operations (
       operation_id uuid PRIMARY KEY, class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
       lesson_date date NOT NULL, revision integer NOT NULL, admin_id text NOT NULL,
@@ -35049,13 +35072,17 @@ app.post('/api/arabesque/admin/aulas/:classId/:lessonDate/attendance', async (re
     }
     const classRow = await client.query('SELECT id,days FROM arabesque.admin_general_classes WHERE id=$1 FOR UPDATE', [classId]);
     if (!classRow.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, error: 'Turma não encontrada.' }); }
+    if (req.body?.standalone !== true) {
+      const approvedPlan = await client.query(`SELECT 1 FROM arabesque.admin_lesson_plans WHERE class_id=$1 AND lesson_date=$2 AND status='approved'`, [classId, lessonDate]);
+      if (!approvedPlan.rowCount) { await client.query('ROLLBACK'); return res.status(409).json({ success: false, error: 'Só é possível iniciar a chamada da aula com um plano revisado e aprovado.' }); }
+    }
     const meetingWeekday = ['domingo','segunda','terca','quarta','quinta','sexta','sabado'][new Date(`${lessonDate}T12:00:00Z`).getUTCDay()];
     const scheduledDays = String(classRow.rows[0].days || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
     if (!scheduledDays.includes(meetingWeekday)) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, error: 'Esta turma não tem aula cadastrada para a data selecionada.' }); }
     const roster = await client.query('SELECT id FROM arabesque.admin_general_students WHERE class_id=$1 ORDER BY id', [classId]);
-    const submitted = marks.map(item => ({ studentId: String(item?.studentId || ''), status: item?.status }));
+    const submitted = marks.map(item => ({ studentId: String(item?.studentId || ''), status: item?.status, late: Boolean(item?.lateAt), lateAt: item?.lateAt ? String(item.lateAt) : null }));
     const validStatuses = new Set(['present', 'absent']);
-    if (submitted.length !== roster.rowCount || submitted.some(item => !validStatuses.has(item.status)) || new Set(submitted.map(item => item.studentId)).size !== roster.rowCount || roster.rows.some(row => !submitted.some(item => item.studentId === row.id))) {
+    if (submitted.length !== roster.rowCount || submitted.some(item => !validStatuses.has(item.status) || (item.lateAt && (item.status !== 'present' || !Number.isFinite(Date.parse(item.lateAt))))) || new Set(submitted.map(item => item.studentId)).size !== roster.rowCount || roster.rows.some(row => !submitted.some(item => item.studentId === row.id))) {
       await client.query('ROLLBACK'); return res.status(400).json({ success: false, error: 'A chamada precisa conter uma resposta para cada aluna matriculada na turma.' });
     }
     const saved = await client.query(`INSERT INTO arabesque.admin_lesson_attendance_operations
