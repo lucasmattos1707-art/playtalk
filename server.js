@@ -34804,6 +34804,59 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
   }
 });
 
+app.post('/api/arabesque/admin/aulas/:classId/:lessonDate/attendance', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  const classId = String(req.params.classId || '').slice(0, 120);
+  const lessonDate = String(req.params.lessonDate || '');
+  const operationId = String(req.body?.operationId || '');
+  const marks = Array.isArray(req.body?.attendance) ? req.body.attendance : [];
+  const payload = { attendance: marks, startedAt: req.body?.startedAt || null, callStartedAt: req.body?.callStartedAt || null, callFinishedAt: req.body?.callFinishedAt || null };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !/^[0-9a-f-]{36}$/i.test(operationId)) {
+    return res.status(400).json({ success: false, error: 'Identificação da aula inválida.' });
+  }
+  const client = await pool.connect();
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    await client.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_attendance_operations (
+      operation_id uuid PRIMARY KEY, class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
+      lesson_date date NOT NULL, revision integer NOT NULL, admin_id text NOT NULL,
+      payload jsonb NOT NULL, received_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    await client.query('BEGIN');
+    const prior = await client.query('SELECT class_id,lesson_date,payload,revision FROM arabesque.admin_lesson_attendance_operations WHERE operation_id=$1', [operationId]);
+    if (prior.rowCount) {
+      const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
+      const same = prior.rows[0].class_id === classId && String(prior.rows[0].lesson_date).slice(0, 10) === lessonDate && JSON.stringify(stable(prior.rows[0].payload)) === JSON.stringify(stable(payload));
+      await client.query('COMMIT');
+      if (!same) return res.status(409).json({ success: false, error: 'Este identificador já foi usado com outros dados.' });
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ success: true, receipt: { id: operationId, revision: prior.rows[0].revision }, duplicate: true });
+    }
+    const classRow = await client.query('SELECT id,days FROM arabesque.admin_general_classes WHERE id=$1 FOR UPDATE', [classId]);
+    if (!classRow.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ success: false, error: 'Turma não encontrada.' }); }
+    const meetingWeekday = ['domingo','segunda','terca','quarta','quinta','sexta','sabado'][new Date(`${lessonDate}T12:00:00Z`).getUTCDay()];
+    const scheduledDays = String(classRow.rows[0].days || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (!scheduledDays.includes(meetingWeekday)) { await client.query('ROLLBACK'); return res.status(400).json({ success: false, error: 'Esta turma não tem aula cadastrada para a data selecionada.' }); }
+    const roster = await client.query('SELECT id FROM arabesque.admin_general_students WHERE class_id=$1 ORDER BY id', [classId]);
+    const submitted = marks.map(item => ({ studentId: String(item?.studentId || ''), status: item?.status }));
+    const validStatuses = new Set(['present', 'absent']);
+    if (submitted.length !== roster.rowCount || submitted.some(item => !validStatuses.has(item.status)) || new Set(submitted.map(item => item.studentId)).size !== roster.rowCount || roster.rows.some(row => !submitted.some(item => item.studentId === row.id))) {
+      await client.query('ROLLBACK'); return res.status(400).json({ success: false, error: 'A chamada precisa conter uma resposta para cada aluna matriculada na turma.' });
+    }
+    const saved = await client.query(`INSERT INTO arabesque.admin_lesson_attendance_operations
+      (operation_id,class_id,lesson_date,revision,admin_id,payload) VALUES ($1,$2,$3,1,$4,$5::jsonb) RETURNING revision`,
+      [operationId, classId, lessonDate, arabesqueAdminIdFromClaims(claims), JSON.stringify({ ...payload, attendance: submitted })]);
+    await client.query('COMMIT');
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, receipt: { id: operationId, revision: saved.rows[0].revision } });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Arabesque lesson attendance save failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível sincronizar a chamada.' });
+  } finally { client.release(); }
+});
+
 app.get('/api/arabesque/admin/general-management/students/:studentId/registration-documents/:documentId', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
