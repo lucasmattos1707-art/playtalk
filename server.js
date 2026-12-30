@@ -35000,6 +35000,7 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
     if (!payload.lessonTime) payload.lessonTime = lessonTime;
     const replaceConflicts = String(req.query?.replaceConflicts || '') === '1';
     const existing = await pool.query(`SELECT p.class_id AS "classId",p.lesson_date::text AS date,p.status,p.payload,
+        COALESCE(p.created_by_admin_id,p.admin_id) AS "createdByAdminId",
         COALESCE(NULLIF(a.display_name,''),NULLIF(a.username,''),'Professora não informada') AS teacher,
         COALESCE(NULLIF(c.name,''),p.payload->>'group','Turma') AS "group",
         COALESCE(NULLIF(p.payload->>'lessonTime',''),to_char(c.start_time,'HH24:MI')) AS "lessonTime"
@@ -35008,9 +35009,20 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
       LEFT JOIN arabesque.admin_general_classes c ON c.id::text=p.class_id
       WHERE p.lesson_date=$1 AND p.status IN ('draft','submitted','approved')`, [lessonDate]);
     const requestedMinutes=Number(lessonTime.slice(0,2))*60+Number(lessonTime.slice(3,5));
-    const sameClassDate=existing.rows.filter(row=>String(row.classId)===classId && String(row.date)===lessonDate);
+    const currentAdminId=arabesqueAdminIdFromClaims(claims);
+    const canEditExistingPlans=await arabesqueCanReviewLessonPlans(claims);
+    const sameClassDate=existing.rows.filter(row=>{
+      if(String(row.classId)!==classId||String(row.date)!==lessonDate)return false;
+      const existingTime=String(row.lessonTime||row.payload?.lessonTime||'');
+      const isSamePlanTime=existingTime===lessonTime;
+      const canEditSamePlan=isSamePlanTime&&(String(row.createdByAdminId)===String(currentAdminId)||canEditExistingPlans);
+      return !canEditSamePlan;
+    });
     const conflicts=existing.rows.filter(row=>{
-      if(String(row.classId)===classId && String(row.date)===lessonDate)return false;
+      if(String(row.classId)===classId && String(row.date)===lessonDate){
+        const existingTime=String(row.lessonTime||row.payload?.lessonTime||'');
+        if(existingTime===lessonTime&&(String(row.createdByAdminId)===String(currentAdminId)||canEditExistingPlans))return false;
+      }
       const time=String(row.lessonTime||row.payload?.lessonTime||'');if(!/^([01]\d|2[0-3]):[0-5]\d$/.test(time))return false;
       const minutes=Number(time.slice(0,2))*60+Number(time.slice(3,5));return Math.abs(minutes-requestedMinutes)<60;
     });
