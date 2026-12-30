@@ -34866,6 +34866,73 @@ app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res)
   }
 });
 
+app.get('/api/arabesque/admin/aulas/music', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_music (
+      id uuid PRIMARY KEY, name text NOT NULL, object_key text NOT NULL UNIQUE,
+      byte_size integer NOT NULL, admin_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    const result = await pool.query(`SELECT id,name,byte_size AS "byteSize",created_at AS "createdAt"
+      FROM arabesque.admin_lesson_music ORDER BY lower(name),created_at DESC LIMIT 500`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, music: result.rows });
+  } catch (error) {
+    console.error('Arabesque lesson music list failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar as músicas das aulas.' });
+  }
+});
+
+app.post('/api/arabesque/admin/aulas/music', express.raw({ type: ['audio/mpeg','audio/mp3','application/octet-stream'], limit: '24mb' }), async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  let objectKey = '';
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const name = String(req.query?.name || '').trim().slice(0, 140);
+    const buffer = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!name || name.length < 2) return res.status(400).json({ success: false, error: 'Informe um nome para a música.' });
+    if (!buffer.length || buffer.length > 24 * 1024 * 1024) return res.status(413).json({ success: false, error: 'Envie um MP3 de até 24 MB.' });
+    const contentType = String(req.headers['content-type'] || '').split(';')[0].toLowerCase();
+    if (!['audio/mpeg','audio/mp3','application/octet-stream'].includes(contentType)) return res.status(415).json({ success: false, error: 'O arquivo precisa ser MP3.' });
+    const id = crypto.randomUUID();
+    objectKey = `arabesque/aulas/music/${id}.mp3`;
+    await putR2Object(objectKey, buffer, 'audio/mpeg', { timeoutMs: 30000, retries: 1 });
+    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_music (
+      id uuid PRIMARY KEY, name text NOT NULL, object_key text NOT NULL UNIQUE,
+      byte_size integer NOT NULL, admin_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+    )`);
+    await pool.query(`INSERT INTO arabesque.admin_lesson_music(id,name,object_key,byte_size,admin_id)
+      VALUES($1,$2,$3,$4,$5)`, [id, name, objectKey, buffer.length, arabesqueAdminIdFromClaims(claims)]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(201).json({ success: true, music: { id, name, byteSize: buffer.length } });
+  } catch (error) {
+    if (objectKey) await deleteR2Object(objectKey).catch(() => {});
+    console.error('Arabesque lesson music upload failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível salvar o MP3 no acervo das aulas.' });
+  }
+});
+
+app.get('/api/arabesque/admin/aulas/music/:musicId/audio', async (req, res) => {
+  if (!requireArabesqueTopAdmin(req, res)) return;
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    const result = await pool.query('SELECT object_key FROM arabesque.admin_lesson_music WHERE id=$1', [String(req.params.musicId || '')]);
+    if (!result.rowCount) return res.status(404).json({ success: false, error: 'Música não encontrada.' });
+    const buffer = await fetchR2ObjectBuffer(result.rows[0].object_key);
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('Content-Length', String(buffer.length));
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(buffer);
+  } catch (error) {
+    console.error('Arabesque lesson music read failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível abrir a música.' });
+  }
+});
+
 app.post('/api/arabesque/admin/aulas/:classId/:lessonDate/attendance', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
