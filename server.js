@@ -34804,6 +34804,68 @@ app.get('/api/arabesque/admin/general-management', async (req, res) => {
   }
 });
 
+app.get('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  const classId = String(req.params.classId || '').slice(0, 120);
+  const lessonDate = String(req.params.lessonDate || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate)) return res.status(400).json({ success: false, error: 'Data da aula inválida.' });
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plans (
+      class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
+      lesson_date date NOT NULL, status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','submitted','approved')),
+      version integer NOT NULL DEFAULT 1, admin_id text NOT NULL, payload jsonb NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (class_id, lesson_date)
+    )`);
+    const result = await pool.query(`SELECT status,version,payload,updated_at AS "updatedAt"
+      FROM arabesque.admin_lesson_plans WHERE class_id=$1 AND lesson_date=$2`, [classId, lessonDate]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, plan: result.rows[0] ? { ...result.rows[0].payload, status: result.rows[0].status,
+      version: result.rows[0].version, updatedAt: result.rows[0].updatedAt } : null });
+  } catch (error) {
+    console.error('Arabesque lesson plan read failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível carregar o plano da aula.' });
+  }
+});
+
+app.put('/api/arabesque/admin/aulas/:classId/:lessonDate/plan', async (req, res) => {
+  const claims = requireArabesqueTopAdmin(req, res);
+  if (!claims) return;
+  const classId = String(req.params.classId || '').slice(0, 120);
+  const lessonDate = String(req.params.lessonDate || '');
+  const status = String(req.body?.status || 'draft');
+  const payload = req.body?.plan;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(lessonDate) || !['draft','submitted','approved'].includes(status) || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return res.status(400).json({ success: false, error: 'Plano ou data inválidos.' });
+  }
+  try {
+    await ensureArabesqueGeneralManagementSchema();
+    await pool.query(`CREATE TABLE IF NOT EXISTS arabesque.admin_lesson_plans (
+      class_id text NOT NULL REFERENCES arabesque.admin_general_classes(id) ON DELETE CASCADE,
+      lesson_date date NOT NULL, status text NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','submitted','approved')),
+      version integer NOT NULL DEFAULT 1, admin_id text NOT NULL, payload jsonb NOT NULL,
+      updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (class_id, lesson_date)
+    )`);
+    const classResult = await pool.query('SELECT id,days FROM arabesque.admin_general_classes WHERE id=$1', [classId]);
+    if (!classResult.rowCount) return res.status(404).json({ success: false, error: 'Turma não encontrada.' });
+    const meetingWeekday = ['domingo','segunda','terca','quarta','quinta','sexta','sabado'][new Date(`${lessonDate}T12:00:00Z`).getUTCDay()];
+    const scheduledDays = String(classResult.rows[0].days || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (!scheduledDays.includes(meetingWeekday)) return res.status(400).json({ success: false, error: 'A turma não tem aula cadastrada para essa data.' });
+    const saved = await pool.query(`INSERT INTO arabesque.admin_lesson_plans(class_id,lesson_date,status,version,admin_id,payload)
+      VALUES ($1,$2,$3,1,$4,$5::jsonb)
+      ON CONFLICT (class_id,lesson_date) DO UPDATE SET status=EXCLUDED.status,version=arabesque.admin_lesson_plans.version+1,
+        admin_id=EXCLUDED.admin_id,payload=EXCLUDED.payload,updated_at=now()
+      RETURNING status,version,updated_at AS "updatedAt"`,
+      [classId, lessonDate, status, arabesqueAdminIdFromClaims(claims), JSON.stringify(payload)]);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ success: true, plan: { status: saved.rows[0].status, version: saved.rows[0].version, updatedAt: saved.rows[0].updatedAt } });
+  } catch (error) {
+    console.error('Arabesque lesson plan save failed:', error?.message || error);
+    res.status(503).json({ success: false, error: 'Não foi possível salvar o plano da aula.' });
+  }
+});
+
 app.post('/api/arabesque/admin/aulas/:classId/:lessonDate/attendance', async (req, res) => {
   const claims = requireArabesqueTopAdmin(req, res);
   if (!claims) return;
